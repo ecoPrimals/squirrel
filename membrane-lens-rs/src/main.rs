@@ -27,9 +27,11 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-const MEMBRANE: &str = "https://hud.primals.eco";
-const SIGNAL: &str = "https://signal.primals.eco";
-const NEUTRON: &str = "https://neutron.primals.eco";
+// Sovereign endpoints — eastgate IS the membrane face (chipmunk, campfire, feeds)
+// All cloud dead. eastgate :80 serves all JSON feeds.
+const MEMBRANE: &str = "http://192.168.4.194";
+const SIGNAL: &str = "http://192.168.4.194";
+const NEUTRON: &str = "http://192.168.4.194";
 
 fn fetch(url: &str) -> Value {
     match ureq::get(url)
@@ -170,7 +172,13 @@ fn handle_tool(name: &str, args: &Value) -> String {
         "human_notes" => handle_notes(args),
         "chipmunk_status" | "human_epitopes" | "topology" | "scan_sweep_sort"
         | "braid_connections" => {
-            let url = feed_url(name).unwrap_or_default();
+            let feed_name = match name {
+                "chipmunk_status" => "chipmunk",
+                "human_epitopes" => "human",
+                "braid_connections" => "braid",
+                other => other,
+            };
+            let url = feed_url(feed_name).unwrap_or_default();
             serde_json::to_string_pretty(&fetch(&url)).unwrap()
         }
         "observe_membrane" => {
