@@ -24,20 +24,26 @@ pub fn antibodies_path() -> PathBuf {
 
 /// HUD public directory.
 pub fn hud_public() -> PathBuf {
-    PathBuf::from("/opt/ecoPrimals/hud/site/public")
+    // Windows (Polaris): use local static dir; Linux (eastgate): /opt path
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Users\mokke\Desktop\Gaia\static")
+    } else {
+        PathBuf::from("/opt/ecoPrimals/hud/site/public")
+    }
 }
 
 /// Feed URLs.
 pub static FEEDS: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     HashMap::from([
-        ("chipmunk", "https://hud.primals.eco/chipmunk.json"),
-        ("human", "https://hud.primals.eco/human.json"),
-        ("dashboard", "https://hud.primals.eco/dashboard.json"),
+        ("chipmunk", "http://192.168.4.194/chipmunk.json"),
+        ("human", "http://192.168.4.194/human.json"),
+        ("dashboard", "http://192.168.4.194/dashboard.json"),
     ])
 });
 
-pub const CLASSIFICATION_URL: &str = "https://detroit.primals.eco/classification.json";
-pub const GRAPH_URL: &str = "https://detroit.primals.eco/graph.json";
+// eastgate serves detroit feeds on the same host
+pub const CLASSIFICATION_URL: &str = "http://192.168.4.194/classification.json";
+pub const GRAPH_URL: &str = "http://192.168.4.194/graph.json";
 
 /// Fleet profile → response action mapping.
 pub static CLEAN_RESPONSES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
