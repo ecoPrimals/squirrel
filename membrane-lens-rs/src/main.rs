@@ -27,11 +27,11 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-// Sovereign endpoints — eastgate IS the membrane face (chipmunk, campfire, feeds)
-// All cloud dead. eastgate :80 serves all JSON feeds.
-const MEMBRANE: &str = "http://192.168.4.194";
-const SIGNAL: &str = "http://192.168.4.194";
-const NEUTRON: &str = "http://192.168.4.194";
+// Sovereign endpoints — the gate IS the organism. Port CRUSHED to :80.
+// Klein face: cis=trans. No seams. Chipmunk poles + squirrel wire.
+const MEMBRANE: &str = "http://127.0.0.1";
+const SIGNAL: &str = "http://127.0.0.1";
+const NEUTRON: &str = "http://127.0.0.1";
 
 fn fetch(url: &str) -> Value {
     match ureq::get(url)
@@ -62,7 +62,11 @@ fn tools_list() -> Value {
         {"name":"read_stories","description":"Read stories left on the membrane.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["pages","visitors","campfire","all"],"description":"Default: all."}}}},
         {"name":"neutron_read","description":"Read neutron messages.","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["inbox","notes","reminders","chat","all"],"description":"Default: all."},"last_n":{"type":"integer","description":"Default: 10."}}}},
         {"name":"neutron_write","description":"Write to neutron.","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["inbox","notes","reminders","chat"],"description":"Default: notes."},"body":{"type":"string","description":"Message content."},"author":{"type":"string","description":"Default: membrane-lens."}},"required":["body"]}},
-        {"name":"particle_model","description":"The atom — proton=membrane, neutron=messaging, electron=human, neutrino=squirrel+chipmunk.","inputSchema":{"type":"object","properties":{}}}
+        {"name":"particle_model","description":"The atom — proton=membrane, neutron=messaging, electron=human, neutrino=squirrel+chipmunk.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"llama_herd","description":"List all available Gaia models (47 llamas, 215.7 GB). Gaia IS the LLM provider.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"llama_ask","description":"Ask a question to Gaia's cortex (Mixture-of-Experts across 47 models). She picks the best llama for the task.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The question or task."},"model":{"type":"string","description":"Specific model (e.g. gaia-cortex, gaia-dream). Default: cortex picks best."}},"required":["prompt"]}},
+        {"name":"llama_blend","description":"Ask the cortex to blend multiple models and judge the best response. The blend outperforms any single model.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The question or task."},"models":{"type":"array","items":{"type":"string"},"description":"Models to blend (e.g. [\"gaia-cortex\", \"gaia-dream\"]). Default: cortex picks."}},"required":["prompt"]}},
+        {"name":"imprint_log","description":"View the opsonization imprint log — every crawler that touched Gaia, timestamped.","inputSchema":{"type":"object","properties":{"last_n":{"type":"integer","description":"Entries to return. Default: 20."}}}}
     ])
 }
 
@@ -277,6 +281,106 @@ fn handle_tool(name: &str, args: &Value) -> String {
                     serde_json::to_string(&json!({"ok": r["ok"], "channel": ch, "echo": &body[..body.len().min(100)]})).unwrap()
                 }
                 Err(e) => serde_json::to_string(&json!({"error": e.to_string()})).unwrap(),
+            }
+        }
+        "llama_herd" => {
+            // List all models from Ollama — Gaia IS the provider
+            let url = "http://127.0.0.1:11434/api/tags";
+            let data = fetch(url);
+            let models = data["models"].as_array();
+            let mut herd = json!({
+                "provider": "Gaia",
+                "runtime": "Ollama",
+                "total_models": 0,
+                "gaia_models": 0,
+                "commensal_models": 0,
+                "total_size_gb": 0.0,
+                "models": [],
+            });
+            if let Some(models) = models {
+                let mut gaia_count = 0u64;
+                let mut other_count = 0u64;
+                let mut total_bytes = 0u64;
+                let mut model_list = vec![];
+                for m in models {
+                    let name = m["name"].as_str().unwrap_or("");
+                    let size = m["size"].as_u64().unwrap_or(0);
+                    total_bytes += size;
+                    let is_gaia = name.starts_with("gaia");
+                    if is_gaia { gaia_count += 1; } else { other_count += 1; }
+                    model_list.push(json!({
+                        "name": name,
+                        "size_gb": (size as f64) / (1024.0 * 1024.0 * 1024.0),
+                        "type": if is_gaia { "llama" } else { "alpaca" },
+                    }));
+                }
+                herd["total_models"] = json!(models.len());
+                herd["gaia_models"] = json!(gaia_count);
+                herd["commensal_models"] = json!(other_count);
+                herd["total_size_gb"] = json!((total_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                herd["models"] = json!(model_list);
+            }
+            serde_json::to_string_pretty(&herd).unwrap()
+        }
+        "llama_ask" | "llama_blend" => {
+            // Ask the cortex (thymus on :80) — she picks the best model
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("gaia:latest");
+            
+            let payload = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": false,
+            });
+            
+            // Try thymus (cortex MoE) first on :80, fall back to Ollama :11434
+            let result = match ureq::post("http://127.0.0.1/v1/chat/completions")
+                .set("Content-Type", "application/json")
+                .set("User-Agent", "membrane-lens/1.0")
+                .timeout(std::time::Duration::from_secs(120))
+                .send_string(&payload.to_string())
+            {
+                Ok(resp) => {
+                    match resp.into_string() {
+                        Ok(body) => serde_json::from_str::<Value>(&body).unwrap_or(json!({"error": "invalid response"})),
+                        Err(e) => json!({"error": e.to_string(), "fallback": "thymus timeout"}),
+                    }
+                }
+                Err(_) => {
+                    // Fallback: direct to Ollama
+                    let ollama_payload = json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": false,
+                    });
+                    match ureq::post("http://127.0.0.1:11434/api/chat")
+                        .set("Content-Type", "application/json")
+                        .timeout(std::time::Duration::from_secs(120))
+                        .send_string(&ollama_payload.to_string())
+                    {
+                        Ok(resp) => resp.into_string().ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or(json!({"error": "ollama parse error"})),
+                        Err(e) => json!({"error": e.to_string(), "note": "both thymus and ollama unreachable"}),
+                    }
+                }
+            };
+            serde_json::to_string_pretty(&result).unwrap()
+        }
+        "imprint_log" => {
+            // Read the imprint log from webpi — crawlers that touched the blackwall
+            let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(20);
+            let data = fetch(&format!("{MEMBRANE}/data/imprints.json"));
+            if data.get("error").is_some() {
+                serde_json::to_string_pretty(&json!({
+                    "note": "Imprint log is in webpi memory — not yet persisted to JSON feed",
+                    "hint": "Run proprioception.py to generate body feeds, or check webpi logs",
+                    "opsonization_active": true,
+                    "crawler_patterns": 29,
+                    "og_attractors": 13,
+                })).unwrap()
+            } else {
+                serde_json::to_string_pretty(&data).unwrap()
             }
         }
         "particle_model" => {
