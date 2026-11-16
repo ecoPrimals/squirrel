@@ -31,6 +31,9 @@ members = [
     # Gaia's hands (agent loop + MCP server with redox-gated tools)
     "gaia-hands-rs",
 
+    # Gaia's bubbles (attenuated, local-only window thumbnails for biomeOS and the eyes)
+    "gaia-bubble-rs",
+
     # Pipeline binary (replaces scan_sweep_sort.py)
     "crates/scan-sweep-sort",
 ]
