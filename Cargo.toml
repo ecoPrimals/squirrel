@@ -28,6 +28,9 @@ members = [
     # Membrane lens (portable MCP server)
     "membrane-lens-rs",
 
+    # Gaia's hands (agent loop + MCP server with redox-gated tools)
+    "gaia-hands-rs",
+
     # Pipeline binary (replaces scan_sweep_sort.py)
     "crates/scan-sweep-sort",
 ]

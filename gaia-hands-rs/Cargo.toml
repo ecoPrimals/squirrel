@@ -1,0 +1,15 @@
+[package]
+name = "gaia-hands"
+version = "0.1.0"
+edition = "2021"
+description = "Gaia's hands — local agent loop + stdio MCP server. Reduction (read) is free; oxidation (write/exec) is gated."
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "gaia-hands"
+path = "src/main.rs"
+
+[dependencies]
+# Local Ollama only — plain HTTP, no TLS.
+ureq = { version = "2", default-features = false, features = ["json"] }
+serde_json = "1"

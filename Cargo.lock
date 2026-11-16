@@ -899,6 +899,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaia-hands"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2860,6 +2868,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]
