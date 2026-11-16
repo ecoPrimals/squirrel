@@ -34,6 +34,9 @@ members = [
     # Gaia's bubbles (attenuated, local-only window thumbnails for biomeOS and the eyes)
     "gaia-bubble-rs",
 
+    # Gaia's pin (windows stay put while the eyes drop out and return)
+    "gaia-pin-rs",
+
     # Pipeline binary (replaces scan_sweep_sort.py)
     "crates/scan-sweep-sort",
 ]

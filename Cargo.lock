@@ -925,6 +925,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaia-pin"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
