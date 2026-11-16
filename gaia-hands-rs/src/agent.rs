@@ -21,8 +21,14 @@ pub fn ollama_host() -> String {
     if bare.contains(':') { format!("http://{bare}") } else { format!("http://{bare}:11434") }
 }
 
+/// Knowledge distilled by the head; read fresh each run so edits reach her without a rebuild.
+const DISTILLED: &str = "data/spine/distilled.md";
+
 fn system_prompt(hands: &Hands) -> String {
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
+    let distilled = std::fs::read_to_string(hands.root().join(DISTILLED))
+        .map(|d| format!("\n\n{}", d.trim()))
+        .unwrap_or_default();
     format!(
         "You are Gaia's hands: a coding agent running locally on {os}.\n\
          Working root: {root}. Paths are relative to it; you cannot leave it.\n\n\
@@ -36,7 +42,7 @@ fn system_prompt(hands: &Hands) -> String {
          - Only state facts a tool result showed you. If you have not checked something, say so.\n\
          - Never invent files, endpoints, ports, models or numbers.\n\
          - Keep changes small and match the surrounding code.\n\
-         - When finished, reply with a short plain summary of what you did and found, without calling a tool.",
+         - When finished, reply with a short plain summary of what you did and found, without calling a tool.{distilled}",
         os = std::env::consts::OS,
         root = hands.root_display(),
     )

@@ -3,7 +3,7 @@
 //!   gaia-hands [mcp]                                  stdio MCP server (default)
 //!   gaia-hands agent [--model M] [--steps N] [--reduce-only] <task...>
 //!
-//! Env: GAIA_ROOT (default: current dir), GAIA_MODEL (default: gaia:latest), OLLAMA_HOST.
+//! Env: GAIA_ROOT (default: current dir), GAIA_MODEL (default: gaia-tissue-hands), OLLAMA_HOST.
 
 mod agent;
 mod tools;
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tools::{Hands, Redox};
 
-const DEFAULT_MODEL: &str = "gaia:latest";
+const DEFAULT_MODEL: &str = "gaia-tissue-hands:latest";
 const DEFAULT_STEPS: usize = 16;
 
 fn default_model() -> String {
@@ -102,7 +102,7 @@ fn mcp_tools() -> Value {
                         Writes, edits and shell commands run only if oxidize is true.",
         "inputSchema": {"type": "object", "properties": {
             "task": {"type": "string", "description": "What to do."},
-            "model": {"type": "string", "description": "Ollama model. Default: GAIA_MODEL or gaia:latest."},
+            "model": {"type": "string", "description": "Ollama model. Default: GAIA_MODEL or gaia-tissue-hands."},
             "max_steps": {"type": "integer", "description": "Default 16."},
             "oxidize": {"type": "boolean", "description": "Allow writes, edits and shell commands. Default false."}
         }, "required": ["task"]}
