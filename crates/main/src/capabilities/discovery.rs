@@ -22,6 +22,7 @@
 //! without needing the `HTTP_REQUEST_PROVIDER_SOCKET` env var bypass.
 
 use anyhow::Result;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use squirrel_mcp_config::unified::TimeoutConfig;
 use std::collections::HashMap;
@@ -659,6 +660,9 @@ async fn is_unix_socket(path: &Path) -> bool {
     }
 }
 
+/// How many sockets are probed at the same time during a scan.
+const PROBES_AT_ONCE: usize = 32;
+
 /// Discover all available capabilities in the environment
 ///
 /// Returns a map of capability name → providers (Arc for zero-copy sharing)
@@ -667,24 +671,34 @@ pub async fn discover_all_capabilities() -> Result<HashMap<String, Vec<Arc<Capab
 
     let mut all_capabilities: HashMap<String, Vec<Arc<CapabilityProvider>>> = HashMap::new();
 
-    // Scan all socket directories
+    // Collect the sockets first, then probe them side by side: a socket that
+    // never answers costs one timeout for the whole scan, not one each.
+    let mut sockets: Vec<PathBuf> = Vec::new();
     for socket_dir in get_socket_directories() {
         if let Ok(mut entries) = fs::read_dir(&socket_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-
-                if is_unix_socket(&path).await
-                    && let Ok(provider) = probe_socket(&path).await
-                {
-                    let provider = Arc::new(provider);
-                    for capability in &provider.capabilities {
-                        all_capabilities
-                            .entry(capability.clone())
-                            .or_default()
-                            .push(Arc::clone(&provider));
-                    }
+                if is_unix_socket(&path).await {
+                    sockets.push(path);
                 }
             }
+        }
+    }
+
+    // `buffered` keeps the order the sockets were found in.
+    let probed: Vec<_> = futures::stream::iter(sockets)
+        .map(|path| async move { probe_socket(&path).await })
+        .buffered(PROBES_AT_ONCE)
+        .collect()
+        .await;
+
+    for provider in probed.into_iter().flatten() {
+        let provider = Arc::new(provider);
+        for capability in &provider.capabilities {
+            all_capabilities
+                .entry(capability.clone())
+                .or_default()
+                .push(Arc::clone(&provider));
         }
     }
 

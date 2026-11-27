@@ -233,6 +233,16 @@ pub fn classify_method(method: &str) -> MethodVisibility {
     }
 }
 
+/// The gate check every dispatch goes through, in one place.
+///
+/// Used for a request's own method and for a method reached through
+/// `tool.execute`, so that going through `tool.execute` can never open a
+/// method the caller could not call directly. Today the gate is permissive
+/// and callers are anonymous (JH-0); when that changes, it changes here.
+pub fn check_dispatch(method: &str) -> Result<(), JsonRpcError> {
+    MethodGate::permissive().check_with_context(method, &CallerContext::anonymous())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
