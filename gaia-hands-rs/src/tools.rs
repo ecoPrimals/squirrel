@@ -2,6 +2,7 @@
 //! Oxidation gives out (write, edit, shell) and must pass the gate.
 
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ const MAX_OUTPUT: usize = 20_000;
 const MAX_GREP_HITS: usize = 200;
 const MAX_GREP_FILE: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
+/// A search of the whole root can mean hundreds of thousands of files. Past this, say so and stop.
+const GREP_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Redox {
@@ -211,14 +214,27 @@ impl Hands {
     }
 
     fn grep(&self, pattern: &str, path: &str, ignore_case: bool) -> Result<String, String> {
+        self.grep_within(pattern, path, ignore_case, GREP_BUDGET)
+    }
+
+    /// Shallow files are read before deep ones, so the source at the top of a tree is searched
+    /// before the data under it. When the time runs out the answer says the search did not finish.
+    fn grep_within(&self, pattern: &str, path: &str, ignore_case: bool, budget: Duration) -> Result<String, String> {
         if pattern.is_empty() {
             return Err("pattern is required".into());
         }
         let needle = if ignore_case { pattern.to_lowercase() } else { pattern.to_string() };
+        let start = Instant::now();
         let mut hits = Vec::new();
-        let mut stack = vec![self.resolve(path)?];
-        while let Some(p) = stack.pop() {
+        let mut files_read = 0usize;
+        let mut ran_out = false;
+        let mut queue = VecDeque::from([self.resolve(path)?]);
+        while let Some(p) = queue.pop_front() {
             if hits.len() >= MAX_GREP_HITS {
+                break;
+            }
+            if start.elapsed() >= budget {
+                ran_out = true;
                 break;
             }
             if p.is_dir() {
@@ -227,7 +243,9 @@ impl Hands {
                     continue;
                 }
                 if let Ok(rd) = fs::read_dir(&p) {
-                    stack.extend(rd.filter_map(Result::ok).map(|e| e.path()));
+                    let mut entries: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+                    entries.sort();
+                    queue.extend(entries);
                 }
                 continue;
             }
@@ -235,9 +253,10 @@ impl Hands {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&p) else { continue };
+            files_read += 1;
             for (i, line) in text.lines().enumerate() {
-                let hay = if ignore_case { line.to_lowercase() } else { line.to_string() };
-                if hay.contains(&needle) {
+                let found = if ignore_case { line.to_lowercase().contains(&needle) } else { line.contains(&needle) };
+                if found {
                     hits.push(format!("{}:{}: {}", self.rel(&p), i + 1, line.trim()));
                     if hits.len() >= MAX_GREP_HITS {
                         break;
@@ -245,12 +264,23 @@ impl Hands {
                 }
             }
         }
+        let unfinished = format!(
+            "THE SEARCH DID NOT FINISH: it stopped at the {} s limit after reading {files_read} files, \
+             shallow ones first. The rest of {path:?} was not searched. Give a narrower path to search it.",
+            budget.as_secs()
+        );
         if hits.is_empty() {
-            return Ok(format!("no matches for {pattern:?}"));
+            return Ok(if ran_out {
+                format!("no matches for {pattern:?} so far. {unfinished}")
+            } else {
+                format!("no matches for {pattern:?} in {files_read} files")
+            });
         }
         let mut out = hits.join("\n");
         if hits.len() >= MAX_GREP_HITS {
             out.push_str(&format!("\n... stopped at {MAX_GREP_HITS} matches"));
+        } else if ran_out {
+            out.push_str(&format!("\n... {unfinished}"));
         }
         Ok(clip(&out))
     }
@@ -362,4 +392,57 @@ fn clip(s: &str) -> String {
     let head: String = s.chars().take(half).collect();
     let tail: String = s.chars().skip(n - half).collect();
     format!("{head}\n... [{} chars clipped] ...\n{tail}", n - MAX_OUTPUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small tree of its own under the temp directory, removed when the test ends.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("gaia-hands-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("deep/deeper")).unwrap();
+            fs::write(dir.join("top.txt"), "nothing here\nthe needle at the top\n").unwrap();
+            fs::write(dir.join("deep/deeper/low.txt"), "the needle far down\n").unwrap();
+            Tree(dir)
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn grep_reads_shallow_files_before_deep_ones() {
+        let tree = Tree::new("order");
+        let hands = Hands::new(&tree.0).unwrap();
+        let out = hands.grep("needle", ".", false).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with("top.txt:2:"), "{out}");
+        assert!(lines[1].contains("low.txt:1:"), "{out}");
+    }
+
+    #[test]
+    fn grep_that_runs_out_of_time_says_it_did_not_finish() {
+        let tree = Tree::new("limit");
+        let hands = Hands::new(&tree.0).unwrap();
+        let out = hands.grep_within("needle", ".", false, Duration::ZERO).unwrap();
+        assert!(out.contains("no matches for \"needle\" so far"), "{out}");
+        assert!(out.contains("DID NOT FINISH"), "{out}");
+    }
+
+    #[test]
+    fn grep_that_finishes_empty_says_how_much_it_read() {
+        let tree = Tree::new("empty");
+        let hands = Hands::new(&tree.0).unwrap();
+        let out = hands.grep("not in any file", ".", false).unwrap();
+        assert_eq!(out, "no matches for \"not in any file\" in 2 files");
+    }
 }
