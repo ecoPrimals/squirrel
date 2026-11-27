@@ -764,6 +764,38 @@ async fn is_unix_socket(path: &Path) -> bool {
 /// How many sockets are probed at the same time during a scan.
 const PROBES_AT_ONCE: usize = 32;
 
+/// Probe every socket, [`PROBES_AT_ONCE`] at a time, and give each answer
+/// with the place its socket had in `sockets`.
+///
+/// The answers come in the order they arrive, not the order asked: a socket
+/// that never answers holds one place until its timeout and the others go
+/// around it, so any number of silent sockets cost one timeout together.
+async fn probe_side_by_side(
+    sockets: Vec<PathBuf>,
+    primal_dir: &Path,
+) -> Vec<(usize, Result<CapabilityProvider, DiscoveryError>)> {
+    futures::stream::iter(sockets.into_iter().enumerate())
+        .map(|(found_at, path)| {
+            let is_primal = path.parent() == Some(primal_dir);
+            async move {
+                let probe = if is_primal {
+                    probe_socket(&path).await
+                } else {
+                    let (method, preamble) = PROBE_QUESTIONS[0];
+                    ask_capabilities(&path, method, preamble)
+                        .await
+                        .map_err(|miss| match miss {
+                            ProbeMiss::Silent(e) | ProbeMiss::Answered(e) => e,
+                        })
+                };
+                (found_at, probe)
+            }
+        })
+        .buffer_unordered(PROBES_AT_ONCE)
+        .collect()
+        .await
+}
+
 /// Discover all available capabilities in the environment
 ///
 /// Returns a map of capability name → providers (Arc for zero-copy sharing)
@@ -798,28 +830,11 @@ pub async fn discover_all_capabilities() -> Result<HashMap<String, Vec<Arc<Capab
     let primal_dir = universal_constants::network::get_socket_dir();
     let primal_dir = fs::canonicalize(&primal_dir).await.unwrap_or(primal_dir);
 
-    // `buffered` keeps the order the sockets were found in.
-    let probed: Vec<_> = futures::stream::iter(sockets)
-        .map(|path| {
-            let is_primal = path.parent() == Some(primal_dir.as_path());
-            async move {
-                if is_primal {
-                    probe_socket(&path).await
-                } else {
-                    let (method, preamble) = PROBE_QUESTIONS[0];
-                    ask_capabilities(&path, method, preamble)
-                        .await
-                        .map_err(|miss| match miss {
-                            ProbeMiss::Silent(e) | ProbeMiss::Answered(e) => e,
-                        })
-                }
-            }
-        })
-        .buffered(PROBES_AT_ONCE)
-        .collect()
-        .await;
+    let mut probed = probe_side_by_side(sockets, &primal_dir).await;
+    // Back into the order the sockets were found in.
+    probed.sort_by_key(|(found_at, _)| *found_at);
 
-    for provider in probed.into_iter().flatten() {
+    for provider in probed.into_iter().filter_map(|(_, probe)| probe.ok()) {
         let provider = Arc::new(provider);
         for capability in &provider.capabilities {
             all_capabilities

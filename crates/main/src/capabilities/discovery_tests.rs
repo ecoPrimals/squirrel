@@ -225,6 +225,61 @@ mod unix_tests {
         })
     }
 
+    /// Two sockets that never answer, further apart than the number probed
+    /// at once, used to cost one timeout each. They cost one together, and
+    /// the answers still come back in the order the sockets were found.
+    #[tokio::test]
+    async fn silent_sockets_cost_one_timeout_between_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let total = PROBES_AT_ONCE + 8;
+        let silent_at = [0, total - 1];
+        let mut sockets = Vec::new();
+        // Bound and never accepted from: a connection is taken into the
+        // backlog and then nothing is ever said.
+        let mut silent = Vec::new();
+        for i in 0..total {
+            let path = dir.path().join(format!("peer{i}.sock"));
+            if silent_at.contains(&i) {
+                silent.push(tokio::net::UnixListener::bind(&path).expect("bind"));
+            } else {
+                scripted_peer(
+                    &path,
+                    vec![(
+                        true,
+                        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                            "methods": [format!("peer{i}.hello")]
+                        }}),
+                    )],
+                )
+                .await;
+            }
+            sockets.push(path);
+        }
+
+        let one_timeout = TimeoutConfig::global().health_check_timeout();
+        let started = std::time::Instant::now();
+        let mut probed = probe_side_by_side(sockets, dir.path()).await;
+        let took = started.elapsed();
+        assert!(
+            took < one_timeout + one_timeout / 2,
+            "took {took:?}, with a timeout of {one_timeout:?}"
+        );
+
+        drop(silent);
+
+        probed.sort_by_key(|(found_at, _)| *found_at);
+        assert_eq!(probed.len(), total);
+        for (i, (found_at, probe)) in probed.iter().enumerate() {
+            assert_eq!(*found_at, i);
+            if silent_at.contains(&i) {
+                assert!(probe.is_err(), "peer{i} never answers");
+            } else {
+                let provider = probe.as_ref().expect("an answering peer");
+                assert_eq!(provider.capabilities, [format!("peer{i}.hello")]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_first_question_is_the_one_every_primal_answers() {
         let dir = tempfile::tempdir().expect("tempdir");

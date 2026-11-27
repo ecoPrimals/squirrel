@@ -100,8 +100,9 @@ pub enum Commands {
     ///
     /// Lets an MCP client (an editor, an agent) use the running Squirrel
     /// server as a hub: ask the local models, list the primals and their
-    /// methods, and call the methods that only report. Which methods can be
-    /// called is set with `SQUIRREL_MCP_CALL_ALLOW`.
+    /// methods, and call a method on a primal. Open by default are only
+    /// health, identity and the list of capabilities; the operator names
+    /// any others in `SQUIRREL_MCP_CALL_ALLOW`.
     Mcp {
         /// Path to the Squirrel server's Unix socket (optional, auto-detected if not specified)
         #[arg(short, long)]
