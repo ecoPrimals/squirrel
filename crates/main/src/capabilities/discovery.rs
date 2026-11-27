@@ -395,35 +395,89 @@ async fn try_registry_query(
     Ok(None)
 }
 
+/// The ways a peer is asked what it can do, in the order they are tried.
+///
+/// `capabilities.list` is the question every primal answers;
+/// `capability.discover` is the older name, kept for peers that know only
+/// that. Some peers require the riboCipher preamble in front of the request
+/// and some cannot parse it, so the first question is asked both ways.
+const PROBE_QUESTIONS: [(&str, bool); 3] = [
+    ("capabilities.list", true),
+    ("capabilities.list", false),
+    ("capability.discover", true),
+];
+
+/// Why one way of asking did not produce a provider.
+enum ProbeMiss {
+    /// The peer is not there or never answered: asking again will not help.
+    Silent(DiscoveryError),
+    /// The peer answered, but not with its capabilities: another way of
+    /// asking may work.
+    Answered(DiscoveryError),
+}
+
 /// Probe a socket to discover what capabilities it provides
 ///
-/// Sends a JSON-RPC discovery request and parses the response
+/// Asks the peer in each of the [`PROBE_QUESTIONS`] ways until one is
+/// answered with a list. A peer that is silent is given up on at once, so a
+/// dead socket costs one timeout, not three.
 pub async fn probe_socket(socket_path: &Path) -> Result<CapabilityProvider, DiscoveryError> {
+    let mut last: Option<DiscoveryError> = None;
+    for (method, preamble) in PROBE_QUESTIONS {
+        match ask_capabilities(socket_path, method, preamble).await {
+            Ok(provider) => return Ok(provider),
+            // Report what the peer said while it was still talking, if it
+            // said anything; otherwise the silence itself.
+            Err(ProbeMiss::Silent(e)) => return Err(last.unwrap_or(e)),
+            Err(ProbeMiss::Answered(e)) => {
+                debug!(
+                    "Socket {:?} did not answer {} (preamble: {}): {}",
+                    socket_path, method, preamble, e
+                );
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| DiscoveryError::ProbeFailed("Not asked".to_string())))
+}
+
+/// Ask a peer one question about its capabilities.
+async fn ask_capabilities(
+    socket_path: &Path,
+    method: &str,
+    preamble: bool,
+) -> Result<CapabilityProvider, ProbeMiss> {
+    let silent = |why: String| ProbeMiss::Silent(DiscoveryError::ProbeFailed(why));
+    let answered = |why: String| ProbeMiss::Answered(DiscoveryError::ProbeFailed(why));
+
     let stream = connect_transport_with_timeout(
         &TransportEndpoint::uds(socket_path.to_string_lossy()),
         TimeoutConfig::global().health_check_timeout(),
     )
     .await
-    .map_err(|e| DiscoveryError::ProbeFailed(e.to_string()))?;
+    .map_err(|e| silent(e.to_string()))?;
 
     let request = serde_json::json!({
         "jsonrpc": "2.0",
-        "method": "capability.discover",
+        "method": method,
         "params": {},
         "id": Uuid::new_v4().to_string(),
     });
 
-    let mut request_str = serde_json::to_string(&request)?;
+    let mut request_str =
+        serde_json::to_string(&request).map_err(|e| ProbeMiss::Silent(DiscoveryError::Json(e)))?;
     request_str.push('\n');
 
     let (read_half, mut write_half) = tokio::io::split(stream);
-    universal_patterns::transport::ribocipher::write_ndjson_preamble(&mut write_half)
-        .await
-        .map_err(|e| DiscoveryError::ProbeFailed(e.to_string()))?;
+    if preamble {
+        universal_patterns::transport::ribocipher::write_ndjson_preamble(&mut write_half)
+            .await
+            .map_err(|e| silent(e.to_string()))?;
+    }
     write_half
         .write_all(request_str.as_bytes())
         .await
-        .map_err(|e| DiscoveryError::ProbeFailed(e.to_string()))?;
+        .map_err(|e| silent(e.to_string()))?;
 
     let mut reader = BufReader::new(read_half);
     let mut response_line = String::new();
@@ -435,8 +489,10 @@ pub async fn probe_socket(socket_path: &Path) -> Result<CapabilityProvider, Disc
     .await
     {
         Ok(Ok(_)) => {
-            // Parse JSON-RPC response
-            let response: serde_json::Value = serde_json::from_str(&response_line)?;
+            // A peer that hangs up, or answers with something that is not
+            // JSON, may still understand the question asked another way.
+            let response: serde_json::Value = serde_json::from_str(&response_line)
+                .map_err(|e| ProbeMiss::Answered(DiscoveryError::Json(e)))?;
 
             // Handle JSON-RPC error responses gracefully
             if let Some(error) = response.get("error") {
@@ -452,43 +508,88 @@ pub async fn probe_socket(socket_path: &Path) -> Result<CapabilityProvider, Disc
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or(-1)
                 );
-                // Socket doesn't support discover_capabilities method - return error
-                return Err(DiscoveryError::ProbeFailed(
-                    "Method not supported".to_string(),
-                ));
+                return Err(answered("Method not supported".to_string()));
             }
 
-            if let Some(result) = response.get("result") {
-                let capabilities: Vec<String> = serde_json::from_value(
-                    result.get("capabilities").cloned().unwrap_or_default(),
-                )?;
+            let Some(result) = response.get("result") else {
+                return Err(answered("No result in response".to_string()));
+            };
 
-                let metadata: HashMap<String, String> =
-                    serde_json::from_value(result.get("metadata").cloned().unwrap_or_default())?;
-
-                // Generate ID from socket name (no primal name knowledge!)
-                let id = socket_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                Ok(CapabilityProvider {
-                    id,
-                    capabilities,
-                    socket: socket_path.to_path_buf(),
-                    metadata,
-                    discovered_via: "probe".to_string(),
-                })
-            } else {
-                Err(DiscoveryError::ProbeFailed(
-                    "No result in response".to_string(),
-                ))
+            let capabilities = capability_names(result);
+            if capabilities.is_empty() {
+                return Err(answered("No capabilities in response".to_string()));
             }
+
+            let mut metadata: HashMap<String, String> =
+                serde_json::from_value(result.get("metadata").cloned().unwrap_or_default())
+                    .unwrap_or_default();
+            // What the peer calls itself, when it says.
+            for key in ["primal", "version"] {
+                if let Some(value) = result.get(key).and_then(|v| v.as_str()) {
+                    metadata
+                        .entry(key.to_string())
+                        .or_insert_with(|| value.to_string());
+                }
+            }
+
+            // Generate ID from socket name (no primal name knowledge!)
+            let id = socket_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
+            Ok(CapabilityProvider {
+                id,
+                capabilities,
+                socket: socket_path.to_path_buf(),
+                metadata,
+                discovered_via: "probe".to_string(),
+            })
         }
-        Ok(Err(e)) => Err(DiscoveryError::ProbeFailed(format!("Read error: {e}"))),
-        Err(_) => Err(DiscoveryError::ProbeFailed("Timeout (>2s)".to_string())),
+        Ok(Err(e)) => Err(silent(format!("Read error: {e}"))),
+        Err(_) => Err(silent("Timeout".to_string())),
     }
+}
+
+/// The capability names in a peer's answer.
+///
+/// Primals answer in a few shapes: `methods` as a list of names (the most
+/// complete, preferred), `capabilities` as a list of names, or
+/// `capabilities` as a list of groups that each carry their `methods`.
+fn capability_names(result: &serde_json::Value) -> Vec<String> {
+    let names = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| e.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let methods = result.get("methods").map(names).unwrap_or_default();
+    if !methods.is_empty() {
+        return methods;
+    }
+
+    let Some(capabilities) = result.get("capabilities") else {
+        return Vec::new();
+    };
+    let flat = names(capabilities);
+    if !flat.is_empty() {
+        return flat;
+    }
+    capabilities
+        .as_array()
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|g| g.get("methods"))
+                .flat_map(names)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Query capability registry for a specific capability
@@ -678,16 +779,42 @@ pub async fn discover_all_capabilities() -> Result<HashMap<String, Vec<Arc<Capab
         if let Ok(mut entries) = fs::read_dir(&socket_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                if is_unix_socket(&path).await {
+                if !is_unix_socket(&path).await {
+                    continue;
+                }
+                // A capability-domain alias (crypto.sock → beardog.sock) is
+                // the same peer: probe the socket itself, once.
+                let path = fs::canonicalize(&path).await.unwrap_or(path);
+                if !sockets.contains(&path) {
                     sockets.push(path);
                 }
             }
         }
     }
 
+    // Sockets in the biomeOS socket directory are primals and get every way
+    // of asking. Anything else found in the wider directories (a desktop
+    // session's own sockets, /tmp, /var/run) is asked once and left alone.
+    let primal_dir = universal_constants::network::get_socket_dir();
+    let primal_dir = fs::canonicalize(&primal_dir).await.unwrap_or(primal_dir);
+
     // `buffered` keeps the order the sockets were found in.
     let probed: Vec<_> = futures::stream::iter(sockets)
-        .map(|path| async move { probe_socket(&path).await })
+        .map(|path| {
+            let is_primal = path.parent() == Some(primal_dir.as_path());
+            async move {
+                if is_primal {
+                    probe_socket(&path).await
+                } else {
+                    let (method, preamble) = PROBE_QUESTIONS[0];
+                    ask_capabilities(&path, method, preamble)
+                        .await
+                        .map_err(|miss| match miss {
+                            ProbeMiss::Silent(e) | ProbeMiss::Answered(e) => e,
+                        })
+                }
+            }
+        })
         .buffered(PROBES_AT_ONCE)
         .collect()
         .await;
