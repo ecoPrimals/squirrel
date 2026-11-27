@@ -18,7 +18,7 @@
 //! let router = AiRouter::new().await?;
 //! ```
 
-use super::adapters::{AiProvider, AiProviderAdapter};
+use super::adapters::{AiProvider, AiProviderAdapter, ChatRequest, ChatTurn, OnPiece};
 use super::constraint_router::select_provider_with_constraints;
 use super::dignity::{DignityCheckRequest, DignityEnforcementLevel, DignityGuard};
 use super::selector::{ProviderInfo, ProviderSelector};
@@ -378,6 +378,87 @@ impl AiRouter {
         );
 
         provider.generate_text(request.clone()).await
+    }
+
+    /// Continue a conversation with messages and tools.
+    ///
+    /// The provider is the first that listed the model when it registered.
+    /// A model nobody listed (pulled since, perhaps) and a request that
+    /// names none go to the first provider that can chat, which answers with
+    /// its default model or says it does not have that one.
+    pub async fn chat(
+        &self,
+        request: &ChatRequest,
+        on_piece: Option<OnPiece<'_>>,
+    ) -> Result<ChatTurn, PrimalError> {
+        if let Some(asked) = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        {
+            run_dignity_check(asked, request.model.as_deref(), None)?;
+        }
+
+        // Not held while the model answers: that can take minutes, and a
+        // provider registering meanwhile must not wait for it.
+        let able: Vec<Arc<AiProvider>> = {
+            let providers = self.providers.read().await;
+            providers.iter().filter(|p| p.can_chat()).cloned().collect()
+        };
+        let provider = request
+            .model
+            .as_deref()
+            .and_then(|model| able.iter().find(|p| p.lists_model(model)))
+            .or_else(|| able.first())
+            .ok_or_else(|| {
+                PrimalError::OperationFailed(
+                    "No provider here can chat with messages and tools. Set LOCAL_AI_ENDPOINT to an Ollama-compatible engine."
+                        .to_string(),
+                )
+            })?;
+        info!(
+            provider = provider.provider_id(),
+            model = request.model.as_deref().unwrap_or("(default)"),
+            messages = request.messages.len(),
+            "Routing chat"
+        );
+        provider.chat(request, on_piece).await
+    }
+
+    /// Every model that can chat, with its provider and whether it can call
+    /// tools: `(provider id, model, tools)`. A provider that does not answer
+    /// is left out.
+    pub async fn chat_models(&self) -> Vec<(String, String, bool)> {
+        let able: Vec<Arc<AiProvider>> = {
+            let providers = self.providers.read().await;
+            providers.iter().filter(|p| p.can_chat()).cloned().collect()
+        };
+        let mut all = Vec::new();
+        for provider in able {
+            match provider.chat_models().await {
+                Ok(models) => all.extend(
+                    models
+                        .into_iter()
+                        .map(|m| (provider.provider_id().to_string(), m.name, m.tools)),
+                ),
+                Err(e) => warn!(
+                    provider = provider.provider_id(),
+                    "cannot list its models: {e}"
+                ),
+            }
+        }
+        all
+    }
+
+    /// The model a chat request that names none is answered by.
+    pub async fn default_chat_model(&self) -> Option<String> {
+        let providers = self.providers.read().await;
+        providers
+            .iter()
+            .find(|p| p.can_chat())
+            .and_then(|p| p.available_model_names().into_iter().next())
     }
 
     /// Map adapter quality tier to selector quality tier.

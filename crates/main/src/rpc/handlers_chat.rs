@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 ecoPrimals Contributors
+
+//! `ai.chat` with a conversation: messages in, the model's turn out, with
+//! tools and with the answer told to the caller as it is written.
+//!
+//! ```json
+//! {"method": "ai.chat", "params": {
+//!     "model": "gaia:latest",
+//!     "messages": [{"role": "user", "content": "..."}],
+//!     "tools": [..],
+//!     "options": {"num_ctx": 16384},
+//!     "stream": true
+//! }}
+//! ```
+//!
+//! Result: `{"message": {"role": "assistant", "content": "..",
+//! "tool_calls"?: [..]}, "model", "provider", "latency_ms", "note"?,
+//! "usage"?: {"prompt_tokens", "completion_tokens"}}`.
+//!
+//! With `"stream": true`, each piece of the text is sent first as an
+//! `ai.chat.delta` notification (see [`super::progress`]), and the request
+//! ends if the caller hangs up. The result carries the whole message either
+//! way.
+//!
+//! `ai.chat` with a `prompt` and no `messages` is the older single-prompt
+//! call and is answered as before.
+
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::info;
+
+use super::jsonrpc_server::{JsonRpcError, JsonRpcServer, error_codes};
+use super::progress;
+use crate::api::ai::adapters::ChatRequest;
+
+/// Whether `ai.chat` params hold a conversation.
+pub(super) fn is_conversation(params: Option<&Value>) -> bool {
+    params.is_some_and(|p| p.get("messages").is_some())
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatParams {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<Value>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    options: Option<Value>,
+    #[serde(default)]
+    stream: bool,
+}
+
+fn invalid(message: impl Into<String>) -> JsonRpcError {
+    JsonRpcError {
+        code: error_codes::INVALID_PARAMS,
+        message: message.into(),
+        data: None,
+    }
+}
+
+impl JsonRpcServer {
+    /// Handle `ai.chat` with `messages`.
+    pub(crate) async fn handle_chat(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
+        let asked: ChatParams = self.parse_params(params)?;
+        if asked.messages.is_empty() {
+            return Err(invalid("Invalid parameters: `messages` is empty"));
+        }
+        if let Some(at) = asked
+            .messages
+            .iter()
+            .position(|m| m.get("role").and_then(Value::as_str).is_none())
+        {
+            return Err(invalid(format!(
+                "Invalid parameters: message {at} has no `role`"
+            )));
+        }
+        if asked.tools.as_ref().is_some_and(|t| !t.is_array()) {
+            return Err(invalid("Invalid parameters: `tools` must be a list"));
+        }
+        if asked.options.as_ref().is_some_and(|o| !o.is_object()) {
+            return Err(invalid("Invalid parameters: `options` must be an object"));
+        }
+
+        let router = self.ai_router.as_ref().ok_or_else(|| JsonRpcError {
+            code: error_codes::INTERNAL_ERROR,
+            message: "AI router not configured. Configure providers to enable AI inference."
+                .to_string(),
+            data: None,
+        })?;
+
+        let telling = asked.stream && progress::listening();
+        if telling {
+            progress::watch_caller();
+        }
+        let request = ChatRequest {
+            model: asked.model.filter(|m| !m.trim().is_empty()),
+            messages: asked.messages,
+            tools: asked
+                .tools
+                .filter(|t| t.as_array().is_some_and(|l| !l.is_empty())),
+            options: asked.options,
+        };
+        let tools = request
+            .tools
+            .as_ref()
+            .and_then(|t| t.as_array())
+            .map_or(0, Vec::len);
+        info!(messages = request.messages.len(), tools, telling, "ai.chat");
+
+        let piece = |text: &str| {
+            progress::tell("ai.chat.delta", &json!({ "text": text }));
+        };
+        let start = Instant::now();
+        let turn = router
+            .chat(&request, telling.then_some(&piece))
+            .await
+            .map_err(|e| JsonRpcError {
+                code: error_codes::INTERNAL_ERROR,
+                message: e.to_string(),
+                data: None,
+            })?;
+
+        let mut result = json!({
+            "message": turn.message,
+            "model": turn.model,
+            "provider": turn.provider_id,
+            "latency_ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+        if let Some(note) = turn.note {
+            result["note"] = Value::String(note);
+        }
+        if let Some((read, written)) = turn.usage {
+            result["usage"] = json!({ "prompt_tokens": read, "completion_tokens": written });
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[path = "handlers_chat_tests.rs"]
+mod tests;

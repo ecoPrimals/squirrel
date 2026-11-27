@@ -67,6 +67,9 @@ stability = "evolving"
 description = "List available inference models across all providers"
 [capabilities.inference_models.input_schema]
 type = "object"
+[capabilities.inference_models.input_schema.properties.chat]
+type = "boolean"
+description = "Also list, as `chat_models`, every model that can hold a conversation and whether it can call tools"
 
 [capabilities.inference_register_provider]
 method = "inference.register_provider"
@@ -145,12 +148,27 @@ type = "string"
 method = "ai.chat"
 domain = "ai.inference"
 stability = "stable"
-description = "Chat completion with message history"
+description = "Chat: a conversation (`messages`, with tools, answered as it is written) or one `prompt`"
 [capabilities.ai_chat.input_schema]
 type = "object"
-required = ["prompt"]
+[capabilities.ai_chat.input_schema.properties.messages]
+type = "array"
+description = "The conversation so far: {role, content, tool_calls?}. Give this or `prompt`."
 [capabilities.ai_chat.input_schema.properties.prompt]
 type = "string"
+description = "One prompt, answered as by ai.query. Give this or `messages`."
+[capabilities.ai_chat.input_schema.properties.model]
+type = "string"
+description = "The model to ask; the provider that has it answers"
+[capabilities.ai_chat.input_schema.properties.tools]
+type = "array"
+description = "With `messages`: the tools the model may call"
+[capabilities.ai_chat.input_schema.properties.options]
+type = "object"
+description = "With `messages`: engine options such as num_ctx and temperature"
+[capabilities.ai_chat.input_schema.properties.stream]
+type = "boolean"
+description = "With `messages`: send each piece of text first, as an `ai.chat.delta` notification"
 
 # --- Capability domain ---
 # stability: stable — core routing contract

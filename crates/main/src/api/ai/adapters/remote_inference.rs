@@ -14,6 +14,8 @@
 //!   Ollama-compatible REST API (`/api/generate`, `/api/embeddings`).
 //!   Used when providers expose an HTTP API instead of (or alongside) UDS.
 
+pub mod chat;
+
 use super::{AiProviderAdapter, QualityTier};
 use crate::api::ai::types::{
     ImageGenerationRequest, ImageGenerationResponse, TextGenerationRequest, TextGenerationResponse,
@@ -128,12 +130,18 @@ fn chat_models(tags: &serde_json::Value, wanted: Option<&str>) -> Vec<String> {
 /// Adapter that routes inference to a remote provider over UDS JSON-RPC or HTTP REST.
 pub struct RemoteInferenceAdapter {
     config: RemoteProviderConfig,
+    /// The provider's models with what each can do, and when they were asked
+    /// for (see `chat::chat_models`).
+    chat_models: tokio::sync::Mutex<Option<(std::time::Instant, Vec<chat::ChatModel>)>>,
 }
 
 impl RemoteInferenceAdapter {
     #[must_use]
     pub const fn new(config: RemoteProviderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            chat_models: tokio::sync::Mutex::const_new(None),
+        }
     }
 
     /// Model names declared at registration time.

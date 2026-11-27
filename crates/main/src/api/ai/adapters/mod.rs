@@ -14,6 +14,7 @@ mod universal;
 /// Remote inference adapter — forwards to springs registered via `inference.register_provider`.
 pub mod remote_inference;
 
+pub use remote_inference::chat::{ChatModel, ChatRequest, ChatTurn, OnPiece};
 pub use remote_inference::{RemoteInferenceAdapter, RemoteProviderConfig};
 pub use universal::{ProviderMetadata, UniversalAiAdapter};
 
@@ -120,6 +121,57 @@ impl AiProvider {
             Self::Universal(_) => Vec::new(),
             #[cfg(test)]
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether this provider can hold a conversation with messages and tools.
+    pub fn can_chat(&self) -> bool {
+        match self {
+            Self::RemoteInference(a) => a.can_chat(),
+            Self::Universal(_) => false,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+
+    /// Whether this provider said, when registered, that it has `model`.
+    pub fn lists_model(&self, model: &str) -> bool {
+        match self {
+            Self::RemoteInference(a) => a.lists_model(model),
+            Self::Universal(_) => false,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+
+    /// Continue a conversation (see [`RemoteInferenceAdapter::chat`]).
+    pub async fn chat(
+        &self,
+        request: &ChatRequest,
+        on_piece: Option<OnPiece<'_>>,
+    ) -> Result<ChatTurn, PrimalError> {
+        match self {
+            Self::RemoteInference(a) => a.chat(request, on_piece).await,
+            Self::Universal(_) => Err(PrimalError::OperationNotSupported(format!(
+                "{} cannot chat with messages and tools",
+                self.provider_id()
+            ))),
+            #[cfg(test)]
+            _ => Err(PrimalError::OperationNotSupported(format!(
+                "{} cannot chat with messages and tools",
+                self.provider_id()
+            ))),
+        }
+    }
+
+    /// The provider's models as it has them now, each with whether it can
+    /// call tools.
+    pub async fn chat_models(&self) -> Result<Vec<ChatModel>, PrimalError> {
+        match self {
+            Self::RemoteInference(a) => a.chat_models().await,
+            Self::Universal(_) => Ok(Vec::new()),
+            #[cfg(test)]
+            _ => Ok(Vec::new()),
         }
     }
 
