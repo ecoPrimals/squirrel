@@ -96,6 +96,18 @@ pub enum Commands {
         timeout: u64,
     },
 
+    /// Serve the Model Context Protocol on stdin/stdout
+    ///
+    /// Lets an MCP client (an editor, an agent) use the running Squirrel
+    /// server as a hub: ask the local models, list the primals and their
+    /// methods, and call the methods that only report. Which methods can be
+    /// called is set with `SQUIRREL_MCP_CALL_ALLOW`.
+    Mcp {
+        /// Path to the Squirrel server's Unix socket (optional, auto-detected if not specified)
+        #[arg(short, long)]
+        socket: Option<String>,
+    },
+
     /// Run health diagnostics
     ///
     /// Performs comprehensive health checks on all Squirrel subsystems,

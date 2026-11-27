@@ -42,7 +42,7 @@ documentation = "https://sporeprint.primals.eco/lab/"
 
 [workspace.dependencies]
 # Core dependencies - shared across workspace
-tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process", "io-std"] }
 thiserror = "1.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }

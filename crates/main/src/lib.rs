@@ -66,6 +66,8 @@ pub mod discovery;
 pub mod error;
 // hardware: excised Wave 157g — GPU detection belongs to compute primals (ToadStool/barraCuda).
 // Squirrel consumes compute.hardware.observe via capability IPC.
+/// MCP front end: `squirrel mcp` — the hub as a Model Context Protocol server.
+pub mod mcp_front;
 pub mod metrics;
 pub mod monitoring;
 /// Niche self-knowledge: identity, capabilities, costs, dependencies.
