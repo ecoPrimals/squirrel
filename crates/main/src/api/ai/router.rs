@@ -124,7 +124,9 @@ impl AiRouter {
     /// `.sock`), delegates to `create_universal_adapter_from_path`.
     /// If it is an HTTP URL, performs a TCP probe to verify the server is
     /// listening and prefers a compute-primal Unix socket (`COMPUTE_SOCKET` /
-    /// tiered resolution) when present for local inference.
+    /// tiered resolution) when present for local inference. When no such
+    /// socket wraps the server, it is used directly over HTTP as an
+    /// Ollama-compatible engine.
     pub(crate) async fn probe_local_ai_endpoint(
         endpoint: &str,
     ) -> Result<Arc<AiProvider>, PrimalError> {
@@ -135,6 +137,7 @@ impl AiRouter {
         }
 
         // HTTP URL — extract host:port and probe
+        let http_url = endpoint;
         let url = url::Url::parse(endpoint).map_err(|e| {
             PrimalError::Configuration(format!("Invalid LOCAL_AI_ENDPOINT URL: {e}"))
         })?;
@@ -170,15 +173,19 @@ impl AiRouter {
             }
         }
 
-        // No compute primal socket wrapping the HTTP endpoint.
-        // UniversalAiAdapter only works with Unix sockets; registering an
-        // HTTP URL as a socket_path would cause every request to fail with
-        // "No such file or directory".  Skip and let the HTTP-based adapters
-        // handle the endpoint via the service mesh instead.
-        Err(PrimalError::OperationFailed(format!(
-            "Local AI at {endpoint} is reachable but no compute primal Unix socket wraps it. \
-             Use the OpenAI adapter (OPENAI_API_KEY + OPENAI_BASE_URL) to \
-             route through the service mesh http.request capability instead."
+        // No compute primal socket wraps the HTTP endpoint: speak to it
+        // directly, the way `inference.register_provider` does for an
+        // Ollama-compatible engine. UniversalAiAdapter only works with Unix
+        // sockets, so the HTTP adapter is the one that fits.
+        let config = super::adapters::remote_inference::local_http_provider(http_url).await?;
+        info!(
+            "Wired LOCAL_AI_ENDPOINT {} directly over HTTP ({} models, default {})",
+            http_url,
+            config.models.len(),
+            config.models.first().map_or("none", String::as_str)
+        );
+        Ok(Arc::new(AiProvider::RemoteInference(
+            super::adapters::RemoteInferenceAdapter::new(config),
         )))
     }
 
@@ -229,10 +236,7 @@ impl AiRouter {
 
         match provider.generate_image(request.clone()).await {
             Ok(response) => {
-                info!(
-                    "Image generation successful via {}",
-                    selected.provider_name
-                );
+                info!("Image generation successful via {}", selected.provider_name);
                 Ok(response)
             }
             Err(e) => {

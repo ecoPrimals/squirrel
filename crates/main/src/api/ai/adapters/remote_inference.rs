@@ -47,6 +47,84 @@ fn inference_uds_read_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Provider id used for the engine named by `LOCAL_AI_ENDPOINT`.
+pub const LOCAL_HTTP_PROVIDER_ID: &str = "local-ai";
+
+/// Describe an Ollama-compatible HTTP engine as a provider by asking it
+/// which models it has (`GET /api/tags`).
+///
+/// The model used when a request names none is `LOCAL_AI_DEFAULT_MODEL` when
+/// the engine has it, otherwise the first model that is not an embedding
+/// model. Fails when the engine has no model that can answer.
+pub async fn local_http_provider(endpoint: &str) -> Result<RemoteProviderConfig, PrimalError> {
+    let endpoint = endpoint.trim_end_matches('/');
+    let tags = get_http_json(
+        &format!("{endpoint}/api/tags"),
+        std::time::Duration::from_secs(3),
+    )
+    .await
+    .map_err(|e| PrimalError::OperationFailed(format!("Cannot list models at {endpoint}: {e}")))?;
+
+    let wanted = std::env::var(universal_constants::env_vars::ai::local::DEFAULT_MODEL).ok();
+    let models = chat_models(&tags, wanted.as_deref());
+    if models.is_empty() {
+        return Err(PrimalError::OperationFailed(format!(
+            "Local AI at {endpoint} has no model that can answer"
+        )));
+    }
+
+    Ok(RemoteProviderConfig {
+        provider_id: LOCAL_HTTP_PROVIDER_ID.to_string(),
+        socket_path: None,
+        endpoint: Some(endpoint.to_string()),
+        models,
+        supported_tasks: vec!["text_generation".to_string(), "chat".to_string()],
+        supports_streaming: false,
+        max_context_size: 4096,
+        quality_tier: None,
+        cost_per_unit: Some(0.0),
+    })
+}
+
+/// The models of an `/api/tags` reply that can answer, `wanted` first.
+/// Embedding models are left out: they cannot complete text.
+fn chat_models(tags: &serde_json::Value, wanted: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = tags
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|m| {
+                    let family = m
+                        .get("details")
+                        .and_then(|d| d.get("family"))
+                        .and_then(|f| f.as_str())
+                        .unwrap_or_default();
+                    !family.contains("bert")
+                })
+                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                .filter(|name| !name.contains("embed"))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(wanted) = wanted {
+        // "gaia" also means "gaia:latest".
+        let tagged = format!("{wanted}:latest");
+        if let Some(at) = names.iter().position(|n| n == wanted || *n == tagged) {
+            let first = names.remove(at);
+            names.insert(0, first);
+        } else {
+            warn!(
+                model = wanted,
+                "LOCAL_AI_DEFAULT_MODEL is not among the engine's models"
+            );
+        }
+    }
+    names
+}
+
 /// Adapter that routes inference to a remote provider over UDS JSON-RPC or HTTP REST.
 pub struct RemoteInferenceAdapter {
     config: RemoteProviderConfig,
@@ -386,6 +464,25 @@ async fn send_http_json(
     url: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, PrimalError> {
+    let payload = serde_json::to_string(body)
+        .map_err(|e| PrimalError::Internal(format!("JSON serialize: {e}")))?;
+    http_exchange(url, Some(&payload), std::time::Duration::from_secs(120)).await
+}
+
+/// Send a GET request over raw TCP and parse the JSON response.
+async fn get_http_json(
+    url: &str,
+    patience: std::time::Duration,
+) -> Result<serde_json::Value, PrimalError> {
+    http_exchange(url, None, patience).await
+}
+
+/// One HTTP/1.1 exchange: POST when there is a payload, GET otherwise.
+async fn http_exchange(
+    url: &str,
+    payload: Option<&str>,
+    patience: std::time::Duration,
+) -> Result<serde_json::Value, PrimalError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let transport_ep = parse_http_transport_endpoint(url)
@@ -396,12 +493,14 @@ async fn send_http_json(
         _ => universal_constants::network::DEFAULT_LOCALHOST,
     };
 
-    let payload = serde_json::to_string(body)
-        .map_err(|e| PrimalError::Internal(format!("JSON serialize: {e}")))?;
-
-    let request_str = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
+    let request_str = payload.map_or_else(
+        || format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"),
+        |payload| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        },
     );
 
     let mut stream = crate::transport::connect_transport_with_timeout(
@@ -417,13 +516,10 @@ async fn send_http_json(
         .map_err(|e| PrimalError::Internal(format!("HTTP write: {e}")))?;
 
     let mut response_buf = Vec::with_capacity(8192);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        stream.read_to_end(&mut response_buf),
-    )
-    .await
-    .map_err(|_| PrimalError::Internal("HTTP read timeout".into()))?
-    .map_err(|e| PrimalError::Internal(format!("HTTP read: {e}")))?;
+    tokio::time::timeout(patience, stream.read_to_end(&mut response_buf))
+        .await
+        .map_err(|_| PrimalError::Internal("HTTP read timeout".into()))?
+        .map_err(|e| PrimalError::Internal(format!("HTTP read: {e}")))?;
 
     let (status, body) = split_http_response(&response_buf).map_err(PrimalError::Internal)?;
     let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
@@ -557,7 +653,7 @@ fn parse_http_path(url: &str) -> &str {
 
 #[cfg(test)]
 mod http_tests {
-    use super::{excerpt, join_chunks, split_http_response};
+    use super::{chat_models, excerpt, join_chunks, split_http_response};
 
     #[test]
     fn a_plain_body_is_read_to_its_content_length() {
@@ -623,6 +719,92 @@ mod http_tests {
         assert!(split_http_response(b"").is_err());
         assert!(split_http_response(b"hello\r\n\r\nworld").is_err());
         assert!(join_chunks(b"zz\r\n{}\r\n0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn embedding_models_are_not_offered_for_answers() {
+        let tags = serde_json::json!({"models": [
+            {"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}},
+            {"name": "all-minilm:latest", "details": {"family": "bert"}},
+            {"name": "qwen2.5:7b", "details": {"family": "qwen2"}},
+            {"name": "gaia:latest", "details": {"family": "qwen2"}},
+            {"name": "no-details:1b"},
+        ]});
+        assert_eq!(
+            chat_models(&tags, None),
+            ["qwen2.5:7b", "gaia:latest", "no-details:1b"]
+        );
+    }
+
+    #[test]
+    fn the_wanted_model_comes_first() {
+        let tags = serde_json::json!({"models": [
+            {"name": "qwen2.5:7b"}, {"name": "gaia:latest"}, {"name": "phi3:latest"},
+        ]});
+        assert_eq!(
+            chat_models(&tags, Some("gaia"))[0],
+            "gaia:latest",
+            "a bare name means :latest"
+        );
+        assert_eq!(chat_models(&tags, Some("phi3:latest"))[0], "phi3:latest");
+        // A model the engine does not have changes nothing.
+        assert_eq!(chat_models(&tags, Some("absent"))[0], "qwen2.5:7b");
+        assert!(chat_models(&serde_json::json!({}), Some("gaia")).is_empty());
+    }
+
+    /// A one-shot HTTP server on loopback that answers with `reply`.
+    async fn serve_once(reply: &'static [u8]) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = peer.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            peer.write_all(reply).await.unwrap();
+            peer.shutdown().await.ok();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        (url, served)
+    }
+
+    #[tokio::test]
+    async fn an_engine_is_described_by_its_own_model_list() {
+        // Chunked, as Ollama sends a long model list.
+        let (url, served) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+              1b\r\n{\"models\":[{\"name\":\"a:1b\"},\r\n11\r\n{\"name\":\"b:7b\"}]}\r\n0\r\n\r\n",
+        )
+        .await;
+
+        let config = super::local_http_provider(&format!("{url}/"))
+            .await
+            .unwrap();
+        let request = served.await.unwrap();
+        assert!(
+            request.starts_with("GET /api/tags HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(config.provider_id, super::LOCAL_HTTP_PROVIDER_ID);
+        assert_eq!(config.endpoint.as_deref(), Some(url.as_str()));
+        assert_eq!(config.socket_path, None);
+        assert!(config.models.contains(&"a:1b".to_string()));
+        assert!(config.models.contains(&"b:7b".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_a_model_is_not_a_provider() {
+        let (url, _served) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}").await;
+        let err = super::local_http_provider(&url).await.unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
     }
 
     #[test]
