@@ -425,16 +425,109 @@ async fn send_http_json(
     .map_err(|_| PrimalError::Internal("HTTP read timeout".into()))?
     .map_err(|e| PrimalError::Internal(format!("HTTP read: {e}")))?;
 
-    let response_str = String::from_utf8_lossy(&response_buf);
-    let body_start = response_str.find("\r\n\r\n").map_or(0, |i| i + 4);
-    let body_str = &response_str[body_start..];
+    let (status, body) = split_http_response(&response_buf).map_err(PrimalError::Internal)?;
+    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
 
-    serde_json::from_str(body_str).map_err(|e| {
-        PrimalError::Internal(format!(
-            "HTTP JSON parse: {e} — body: {}",
-            &body_str[..body_str.len().min(200)]
-        ))
+    if !(200..300).contains(&status) {
+        // Ollama explains a refusal as `{"error": "..."}`; pass its words on.
+        let said = parsed
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| excerpt(&body));
+        return Err(PrimalError::Internal(format!("HTTP {status}: {said}")));
+    }
+
+    parsed.map_err(|e| {
+        PrimalError::Internal(format!("HTTP JSON parse: {e} — body: {}", excerpt(&body)))
     })
+}
+
+/// The first 200 characters of a body, for error messages.
+fn excerpt(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().take(200).collect()
+}
+
+/// Split a complete HTTP/1.1 response into its status code and body.
+///
+/// The request is sent with `Connection: close`, so `raw` is everything the
+/// server wrote. A body sent with `Transfer-Encoding: chunked` (what Ollama
+/// does for any reply over about 2 KB) is put back together; otherwise the
+/// body is what follows the headers, cut to `Content-Length` when given.
+fn split_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP response has no header end".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let body = &raw[head_end + 4..];
+
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "HTTP response has no status line".to_string())?;
+
+    let mut chunked = false;
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok();
+        }
+    }
+
+    if chunked {
+        return Ok((status, join_chunks(body)?));
+    }
+    let body = match length {
+        Some(n) if n > body.len() => {
+            return Err(format!(
+                "HTTP response cut short: {} of {n} bytes",
+                body.len()
+            ));
+        }
+        Some(n) => &body[..n],
+        None => body,
+    };
+    Ok((status, body.to_vec()))
+}
+
+/// Put a chunked body back together (RFC 9112 §7.1). Chunk extensions and
+/// trailers are skipped.
+fn join_chunks(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut whole = Vec::with_capacity(rest.len());
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "HTTP chunked body cut short: no chunk size".to_string())?;
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("HTTP chunked body: bad chunk size {size_hex:?}"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok(whole);
+        }
+        if rest.len() < size {
+            return Err(format!(
+                "HTTP chunked body cut short: {} of {size} bytes",
+                rest.len()
+            ));
+        }
+        whole.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        // Each chunk's data is followed by CRLF.
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+    }
 }
 
 /// Parse an HTTP URL into a `TransportEndpoint::Tcp` for connect.
@@ -460,4 +553,85 @@ fn parse_http_path(url: &str) -> &str {
     without_scheme
         .find('/')
         .map_or("/", |i| &without_scheme[i..])
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::{excerpt, join_chunks, split_http_response};
+
+    #[test]
+    fn a_plain_body_is_read_to_its_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\": true}\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"ok\": true}\n");
+    }
+
+    #[test]
+    fn a_chunked_body_is_put_back_together() {
+        // What Ollama sends for a reply over ~2 KB: sizes in hex, then data.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+            b\r\n{\"response\"\r\n8;ext=1\r\n:\"Blue\"}\r\n0\r\n\r\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"response\":\"Blue\"}");
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["response"], "Blue");
+    }
+
+    #[test]
+    fn header_names_match_in_any_case() {
+        let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert_eq!(split_http_response(raw).unwrap().1, b"{}");
+    }
+
+    #[test]
+    fn the_status_of_a_refusal_is_kept() {
+        let raw = b"HTTP/1.1 404 Not Found\r\nContent-Length: 28\r\n\r\n{\"error\":\"model not found\"}\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 404);
+        assert!(String::from_utf8_lossy(&body).contains("model not found"));
+    }
+
+    #[test]
+    fn a_body_cut_short_is_an_error_not_half_an_answer() {
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"response\":";
+        assert!(
+            split_http_response(short)
+                .unwrap_err()
+                .contains("cut short")
+        );
+
+        let short_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\n{\"response\":";
+        assert!(
+            split_http_response(short_chunk)
+                .unwrap_err()
+                .contains("cut short")
+        );
+
+        // Data arrived, but the closing zero chunk never did.
+        assert!(
+            join_chunks(b"2\r\n{}\r\n")
+                .unwrap_err()
+                .contains("cut short")
+        );
+    }
+
+    #[test]
+    fn what_is_not_http_is_refused() {
+        assert!(split_http_response(b"").is_err());
+        assert!(split_http_response(b"hello\r\n\r\nworld").is_err());
+        assert!(join_chunks(b"zz\r\n{}\r\n0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn an_excerpt_never_cuts_a_character_in_half() {
+        // One byte, then 150 two-byte characters: byte 200 falls inside one.
+        let body = format!("a{}", "é".repeat(150));
+        let cut = excerpt(body.as_bytes());
+        assert_eq!(cut.chars().count(), 151);
+        let long = "é".repeat(400);
+        assert_eq!(excerpt(long.as_bytes()).chars().count(), 200);
+    }
 }
