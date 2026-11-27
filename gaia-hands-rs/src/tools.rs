@@ -16,6 +16,9 @@ const MAX_GREP_FILE: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
 /// A search of the whole root can mean hundreds of thousands of files. Past this, say so and stop.
 const GREP_BUDGET: Duration = Duration::from_secs(20);
+/// Where her own runs are kept (answers she gave before, right or wrong). An earlier answer is not
+/// evidence, so a search from above leaves this out; she can still name it as the path.
+const OWN_RECORD: &str = "data/hands";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Redox {
@@ -53,7 +56,8 @@ pub fn specs() -> Vec<Spec> {
         Spec {
             name: "grep",
             redox: Redox::Reduce,
-            description: "Search files recursively for a literal substring. Returns path:line: text.",
+            description: "Search files recursively for a literal substring. Returns path:line: text. \
+                          Your own run record (data/hands) is left out unless you give it as the path.",
             schema: json!({"type": "object", "properties": {
                 "pattern": {"type": "string", "description": "Literal text to find."},
                 "path": {"type": "string", "description": "File or directory to search. Default '.'."},
@@ -228,7 +232,10 @@ impl Hands {
         let mut hits = Vec::new();
         let mut files_read = 0usize;
         let mut ran_out = false;
-        let mut queue = VecDeque::from([self.resolve(path)?]);
+        let from = self.resolve(path)?;
+        let own_record = self.root.join(OWN_RECORD);
+        let leave_out_own = !from.starts_with(&own_record);
+        let mut queue = VecDeque::from([from]);
         while let Some(p) = queue.pop_front() {
             if hits.len() >= MAX_GREP_HITS {
                 break;
@@ -239,7 +246,7 @@ impl Hands {
             }
             if p.is_dir() {
                 let skip = p.file_name().map_or(false, |n| SKIP_DIRS.contains(&n.to_string_lossy().as_ref()));
-                if skip {
+                if skip || (leave_out_own && p == own_record) {
                     continue;
                 }
                 if let Ok(rd) = fs::read_dir(&p) {
@@ -436,6 +443,19 @@ mod tests {
         let out = hands.grep_within("needle", ".", false, Duration::ZERO).unwrap();
         assert!(out.contains("no matches for \"needle\" so far"), "{out}");
         assert!(out.contains("DID NOT FINISH"), "{out}");
+    }
+
+    #[test]
+    fn grep_from_above_leaves_her_own_record_out() {
+        let tree = Tree::new("own");
+        fs::create_dir_all(tree.0.join("data/hands")).unwrap();
+        fs::write(tree.0.join("data/hands/runs.jsonl"), "an earlier answer about the needle\n").unwrap();
+        let hands = Hands::new(&tree.0).unwrap();
+        let from_root = hands.grep("needle", ".", false).unwrap();
+        assert_eq!(from_root.lines().count(), 2, "{from_root}");
+        assert!(!from_root.contains("runs.jsonl"), "{from_root}");
+        let named = hands.grep("needle", "data/hands", false).unwrap();
+        assert!(named.contains("runs.jsonl:1:"), "{named}");
     }
 
     #[test]
