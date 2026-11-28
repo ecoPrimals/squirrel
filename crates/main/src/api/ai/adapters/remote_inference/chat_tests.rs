@@ -31,6 +31,8 @@ fn ask(model: &str, text: &str) -> ChatRequest {
         messages: vec![json!({ "role": "user", "content": text })],
         tools: None,
         options: None,
+        speaker: Speaker::Unknown,
+        think: None,
     }
 }
 
@@ -292,4 +294,29 @@ fn a_bare_name_means_the_latest() {
     assert!(local.lists_model("qwen2.5:7b"));
     assert!(!local.lists_model("qwen2.5"));
     assert!(!local.lists_model("phi3"));
+}
+
+#[test]
+fn a_provider_knows_whether_its_engine_is_on_this_device() {
+    for here in [
+        "http://127.0.0.1:11436",
+        "http://localhost:11434/",
+        "http://LOCALHOST",
+        "http://[::1]:11434/api",
+        "http://127.8.9.10:1",
+        "http://user@127.0.0.1:1",
+    ] {
+        assert!(provider(here, &[]).on_this_device(), "{here}");
+    }
+    for elsewhere in [
+        "http://192.168.4.147:11434",
+        "https://api.example.com/v1",
+        "http://127.0.0.1.example.com:80",
+        "http://127.0.0.1@example.com",
+        "http://[2001:db8::1]:11434",
+        "ftp://127.0.0.1",
+        "",
+    ] {
+        assert!(!provider(elsewhere, &[]).on_this_device(), "{elsewhere}");
+    }
 }

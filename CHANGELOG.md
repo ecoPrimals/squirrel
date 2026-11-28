@@ -104,6 +104,7 @@ Security evolved from inline BearDog coupling to capability-based crypto provide
 - **CredentialStore integration** (Wave 150u): BearDog `secrets.*` JSON-RPC for platform secret backends (Linux SecretService, Windows DPAPI, Android Keystore).
 - **Auth delegation** (Wave 141): Squirrel intentionally delegates auth — `auth.mode` not exposed; callers use security capability provider.
 - **DignityGuard** (Wave 116): `SQUIRREL_DIGNITY_ENFORCEMENT` env (warn/enforce/audit) — configurable request dignity enforcement.
+- **DignityGuard weighs before it flags** (after Wave 116): a phrase list alone flagged any message holding a listed word, including a program's own nudge to a model. Listed words are now cues, matched as whole words; a model on this device weighs the cued message with its writer (`speaker` on `ai.chat`) and the turn it answers; only a weighed concern is told (`note`) or, under `enforce`, refused. Unweighed messages pass. `SQUIRREL_DIGNITY_WEIGHING=off` turns the weighing off.
 
 ---
 

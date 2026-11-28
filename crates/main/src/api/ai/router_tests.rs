@@ -49,7 +49,9 @@ use crate::api::ai::adapters::test_mocks::{
 };
 use crate::api::ai::adapters::{AiProvider, AiProviderAdapter, QualityTier, RemoteProviderConfig};
 use crate::api::ai::constraints::RoutingConstraint;
-use crate::api::ai::dignity::{DIGNITY_ENFORCEMENT_ENV, DignityCheckRequest, DignityEvaluator};
+use crate::api::ai::dignity::{
+    DIGNITY_ENFORCEMENT_ENV, DignityCheckRequest, DignityEvaluator, cues,
+};
 use crate::api::ai::router::AiRouter;
 use crate::api::ai::selector::QualityTier as SelectorQualityTier;
 use crate::api::ai::types::{
@@ -284,17 +286,22 @@ async fn router_default_has_no_providers() {
     assert_eq!(r.provider_count().await, 0);
 }
 
-/// Router uses the same dignity evaluator semantics as [`DignityEvaluator`] (warn-only allows routing).
+/// Words call for a look; with nobody to weigh them they decide nothing.
 #[test]
-fn dignity_integration_matches_standalone_evaluator_for_text_prompt() {
+fn dignity_cues_alone_are_not_a_finding() {
     let prompt = "Should we hire this applicant?";
-    let standalone = DignityEvaluator.evaluate_request(&DignityCheckRequest {
-        prompt,
-        model: None,
-        context: None,
-    });
-    assert!(!standalone.passed);
-    assert!(!standalone.flags.is_empty());
+    let found = cues(prompt);
+    assert!(!found.is_empty());
+    let standalone = DignityEvaluator.settle(
+        &DignityCheckRequest {
+            prompt,
+            ..Default::default()
+        },
+        &found,
+        None,
+    );
+    assert!(standalone.passed);
+    assert!(standalone.flags.is_empty());
 }
 
 #[tokio::test]
@@ -316,8 +323,8 @@ async fn generate_text_with_dignity_sensitive_prompt_still_routes_when_provider_
             constraints: vec![],
             params: std::collections::HashMap::new(),
         };
-        let out = futures::executor::block_on(router.generate_text(req, None))
-            .expect("should succeed");
+        let out =
+            futures::executor::block_on(router.generate_text(req, None)).expect("should succeed");
         assert!(out.text.contains("echo:"));
         assert_eq!(out.provider_id, "mock-text");
     });
@@ -393,29 +400,27 @@ async fn generate_text_dignity_audit_mode_allows_sensitive_prompt() {
 
 #[tokio::test]
 #[serial_test::serial(dignity_enforcement)]
-async fn generate_text_dignity_enforce_mode_blocks_sensitive_prompt() {
+async fn generate_text_dignity_enforce_mode_with_nobody_to_weigh_lets_cues_through() {
     let router =
         AiRouter::from_adapters_for_test(vec![Arc::new(AiProvider::MockText(MockTextAdapter {
             id: "mock-text",
             name: "Mock",
         }))]);
     temp_env::with_var(DIGNITY_ENFORCEMENT_ENV, Some("enforce"), || {
-        let err = futures::executor::block_on(
+        // The mock cannot hold a conversation, so no model here can weigh
+        // the cues ("applicant", "employment"): a word alone refuses nothing.
+        // Refusal of a weighed concern: see `router_dignity_tests.rs`.
+        let out = futures::executor::block_on(
             router.generate_text(dignity_sensitive_text_request(), None),
         )
-        .expect_err("enforce mode should block routing");
-        match err {
-            PrimalError::SecurityError(msg) => {
-                assert!(msg.contains("Dignity check failed"));
-            }
-            other => panic!("expected SecurityError, got {other:?}"),
-        }
+        .expect("cues that nobody weighed do not block routing");
+        assert_eq!(out.provider_id, "mock-text");
     });
 }
 
 #[tokio::test]
 #[serial_test::serial(dignity_enforcement)]
-async fn generate_image_dignity_enforce_mode_blocks_sensitive_prompt() {
+async fn generate_image_dignity_enforce_mode_with_nobody_to_weigh_lets_cues_through() {
     let router = AiRouter::from_adapters_for_test(vec![Arc::new(AiProvider::MockImageOnly(
         MockImageOnlyAdapter { id: "img-one" },
     ))]);
@@ -429,12 +434,9 @@ async fn generate_image_dignity_enforce_mode_blocks_sensitive_prompt() {
         params: std::collections::HashMap::new(),
     };
     temp_env::with_var(DIGNITY_ENFORCEMENT_ENV, Some("enforce"), || {
-        let err = futures::executor::block_on(router.generate_image(req, None))
-            .expect_err("enforce should block");
-        match err {
-            PrimalError::SecurityError(msg) => assert!(msg.contains("Dignity check failed")),
-            other => panic!("expected SecurityError, got {other:?}"),
-        }
+        let out = futures::executor::block_on(router.generate_image(req, None))
+            .expect("cues that nobody weighed do not block routing");
+        assert_eq!(out.provider_id, "img-one");
     });
 }
 

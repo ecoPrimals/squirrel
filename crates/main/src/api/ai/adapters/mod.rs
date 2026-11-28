@@ -134,6 +134,16 @@ impl AiProvider {
         }
     }
 
+    /// Whether what is sent to this provider stays on this device.
+    pub fn on_this_device(&self) -> bool {
+        match self {
+            Self::RemoteInference(a) => a.on_this_device(),
+            Self::Universal(_) => false,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+
     /// Whether this provider said, when registered, that it has `model`.
     pub fn lists_model(&self, model: &str) -> bool {
         match self {

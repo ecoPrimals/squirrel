@@ -166,6 +166,9 @@ description = "With `messages`: the tools the model may call"
 [capabilities.ai_chat.input_schema.properties.options]
 type = "object"
 description = "With `messages`: engine options such as num_ctx and temperature"
+[capabilities.ai_chat.input_schema.properties.speaker]
+type = "string"
+description = "With `messages`: who wrote the last user message, `human` or `program`. For the dignity weighing only; never sent to the engine."
 [capabilities.ai_chat.input_schema.properties.stream]
 type = "boolean"
 description = "With `messages`: send each piece of text first, as an `ai.chat.delta` notification"

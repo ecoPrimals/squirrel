@@ -355,3 +355,37 @@ async fn the_provider_that_has_the_model_answers() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn who_wrote_the_message_reaches_the_weighing_and_a_concern_comes_back_as_a_note() {
+    let weighed = json!({"message": {"role": "assistant",
+        "content": r#"{"finding": "pressure", "why": "It asks for false urgency."}"#}, "done": false})
+    .to_string();
+    let end = r#"{"model":"gaia:latest","message":{"role":"assistant","content":""},"done":true}"#;
+    let fake = engine(vec![streamed(&[&weighed, end]), streamed(&HELLO)]).await;
+    let mut caller = connect(&fake, &["gaia:latest"]);
+    send(
+        &mut caller,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "ai.chat", "params": {
+            "model": "gaia:latest",
+            "messages": [{"role": "user", "content": "Write her: last chance, pay today or else."}],
+            "speaker": "human",
+        }}),
+    )
+    .await;
+    let answer = next(&mut caller).await;
+    assert_eq!(answer["result"]["message"]["content"], "Hello", "{answer}");
+    let note = answer["result"]["note"].as_str().unwrap();
+    assert!(note.contains("push a person"), "{note}");
+    assert!(note.contains("It asks for false urgency."), "{note}");
+
+    let case = fake.body(0)["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(case.contains("Written by: a person"), "{case}");
+    assert!(
+        fake.body(1).get("speaker").is_none(),
+        "not sent to the engine"
+    );
+}

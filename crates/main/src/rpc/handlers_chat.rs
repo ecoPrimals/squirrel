@@ -10,9 +10,15 @@
 //!     "messages": [{"role": "user", "content": "..."}],
 //!     "tools": [..],
 //!     "options": {"num_ctx": 16384},
-//!     "stream": true
+//!     "stream": true,
+//!     "speaker": "human"
 //! }}
 //! ```
+//!
+//! `speaker` says who wrote the last user message: `"human"`, or `"program"`
+//! when an agent's own loop wrote it. It is optional, and is for the dignity
+//! look at that message (see `api::ai::dignity`); a concern found there
+//! comes back in the result's `note`.
 //!
 //! Result: `{"message": {"role": "assistant", "content": "..",
 //! "tool_calls"?: [..]}, "model", "provider", "latency_ms", "note"?,
@@ -35,6 +41,7 @@ use tracing::info;
 use super::jsonrpc_server::{JsonRpcError, JsonRpcServer, error_codes};
 use super::progress;
 use crate::api::ai::adapters::ChatRequest;
+use crate::api::ai::dignity::Speaker;
 
 /// Whether `ai.chat` params hold a conversation.
 pub(super) fn is_conversation(params: Option<&Value>) -> bool {
@@ -52,6 +59,8 @@ struct ChatParams {
     options: Option<Value>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    speaker: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> JsonRpcError {
@@ -103,6 +112,11 @@ impl JsonRpcServer {
                 .tools
                 .filter(|t| t.as_array().is_some_and(|l| !l.is_empty())),
             options: asked.options,
+            speaker: asked
+                .speaker
+                .as_deref()
+                .map_or(Speaker::Unknown, Speaker::parse),
+            think: None,
         };
         let tools = request
             .tools

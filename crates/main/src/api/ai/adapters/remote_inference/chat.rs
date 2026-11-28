@@ -21,6 +21,7 @@ use super::{
     RemoteInferenceAdapter, excerpt, get_http_json, parse_http_path, parse_http_transport_endpoint,
     send_http_json,
 };
+use crate::api::ai::dignity::Speaker;
 use crate::error::PrimalError;
 
 /// Longest wait for the engine's first byte: it may have to load the model.
@@ -44,6 +45,12 @@ pub struct ChatRequest {
     pub tools: Option<Value>,
     /// Engine options (`num_ctx`, `temperature`, ...), passed through.
     pub options: Option<Value>,
+    /// Who wrote the last user message, when the caller says. Not sent to
+    /// the engine: it is for the dignity look (see `api::ai::dignity`).
+    pub speaker: Speaker,
+    /// Whether a model that can think before it answers is to (`think`).
+    /// `None`: as the engine and the model see fit.
+    pub think: Option<bool>,
 }
 
 /// The model's turn.
@@ -117,6 +124,9 @@ impl RemoteInferenceAdapter {
         }
         if let Some(options) = &request.options {
             body["options"] = options.clone();
+        }
+        if let Some(think) = request.think {
+            body["think"] = Value::Bool(think);
         }
         let url = format!("{endpoint}/api/chat");
         debug!(

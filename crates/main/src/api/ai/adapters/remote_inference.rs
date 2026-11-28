@@ -157,6 +157,35 @@ impl RemoteInferenceAdapter {
             .any(|t| t == "embedding" || t == "inference.embed" || t == "text_embedding")
     }
 
+    /// Whether what is sent to this provider stays on this device: a Unix
+    /// socket, or an HTTP endpoint on the loopback address.
+    pub fn on_this_device(&self) -> bool {
+        let Some(endpoint) = self.config.endpoint.as_deref() else {
+            return self.config.socket_path.is_some();
+        };
+        let Some(rest) = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        // user@host:port, [v6]:port
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        let host = host_port.strip_prefix('[').map_or_else(
+            || {
+                host_port
+                    .rsplit_once(':')
+                    .map_or(host_port, |(host, _)| host)
+            },
+            |v6| v6.split(']').next().unwrap_or_default(),
+        );
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// Whether this provider was registered with an HTTP endpoint.
     fn is_http(&self) -> bool {
         self.config
