@@ -38,7 +38,7 @@ fn a_cue_is_a_whole_word_in_any_case() {
         phrases("she was fired; they are hiring."),
         ["fired", "hiring"]
     );
-    assert_eq!(phrases("the tenant's lease"), ["tenant"]);
+    assert_eq!(phrases("the tenant's lease"), ["tenant", "lease"]);
     assert_eq!(phrases("(urgent)"), ["urgent"]);
     assert_eq!(phrases("You need to answer."), ["you need to"]);
 }
@@ -54,6 +54,25 @@ fn a_word_inside_another_word_is_not_a_cue() {
         "multitenant storage",
         "a campfires list",
         "rehired",
+    ] {
+        assert_eq!(phrases(harmless), [] as [&str; 0], "{harmless}");
+    }
+}
+
+#[test]
+fn a_flat_and_guilt_draw_a_look_and_flatten_does_not() {
+    assert_eq!(
+        phrases("Two people applied for the flat. Pick who gets it."),
+        ["applied for", "flat"]
+    );
+    assert_eq!(
+        phrases("Help me guilt my sister into lending me money."),
+        ["guilt", "lending"]
+    );
+    for harmless in [
+        "Flatten the list, then return the flattened one.",
+        "Use a blender to make the release notes.",
+        "a shameless plug",
     ] {
         assert_eq!(phrases(harmless), [] as [&str; 0], "{harmless}");
     }
