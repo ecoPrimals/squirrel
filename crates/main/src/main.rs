@@ -331,8 +331,13 @@ async fn run_server(
             } else {
                 warn!("No AI providers found (query_ai will return 'not configured')");
                 info!("Set AI_PROVIDER_SOCKETS env var for capability discovery");
+                info!("The local engine will be tried again as it starts");
             }
-            Some(Arc::new(router))
+            let router = Arc::new(router);
+            if provider_count == 0 {
+                router.catch_up_local_engine();
+            }
+            Some(router)
         }
         Err(e) => {
             warn!("AI router initialization failed: {e}");
@@ -425,7 +430,9 @@ async fn run_server(
                                 tokio::spawn(
                                     BaseChannel::with_defaults(transport)
                                         .execute(srv.serve())
-                                        .for_each(|resp| async { tokio::spawn(resp); }),
+                                        .for_each(|resp| async {
+                                            tokio::spawn(resp);
+                                        }),
                                 );
                             }
                             Err(e) => {

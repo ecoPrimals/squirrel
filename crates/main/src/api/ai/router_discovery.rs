@@ -127,10 +127,14 @@ async fn discover_local_ai(providers: &mut Vec<Arc<AiProvider>>) {
                 providers.push(adapter);
             }
             Ok(Err(e)) => {
-                debug!("Local AI endpoint {} not reachable: {}", endpoint, e);
+                warn!(
+                    "Local AI endpoint {endpoint} did not answer ({e}). It is often still starting; it will be tried again."
+                );
             }
             Err(_) => {
-                debug!("Local AI endpoint {} probe timed out (>3s)", endpoint);
+                warn!(
+                    "Local AI endpoint {endpoint} probe timed out (>3s). It will be tried again."
+                );
             }
         }
     } else if providers.is_empty() {

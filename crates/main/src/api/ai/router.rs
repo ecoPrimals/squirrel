@@ -107,6 +107,49 @@ impl AiRouter {
         })
     }
 
+    /// The local engine is often not listening yet when squirrel starts, on a
+    /// boot. When nothing was found, keep trying the configured local endpoint
+    /// and register it when it answers.
+    pub fn catch_up_local_engine(self: &Arc<Self>) {
+        let Some(endpoint) = Self::resolve_local_ai_endpoint() else {
+            return;
+        };
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            for wait in [2_u64, 5, 10, 20, 30, 60] {
+                if router.provider_count().await > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                if router.provider_count().await > 0 {
+                    return;
+                }
+                match Self::probe_local_ai_endpoint(&endpoint).await {
+                    Ok(provider) => {
+                        let id = provider.provider_id().to_string();
+                        router.install(provider).await;
+                        info!(provider = %id, "Local engine came up after startup and was registered");
+                        return;
+                    }
+                    Err(e) => warn!("Local engine at {endpoint} still not answering ({e})"),
+                }
+            }
+        });
+    }
+
+    /// Put a provider discovery just found into the list, replacing one with
+    /// the same id.
+    async fn install(&self, provider: Arc<AiProvider>) {
+        let id = provider.provider_id().to_string();
+        let mut providers = self.providers.write().await;
+        if let Some(pos) = providers.iter().position(|p| p.provider_id() == id) {
+            providers[pos] = provider;
+        } else {
+            providers.push(provider);
+        }
+        info!(provider = %id, total = providers.len(), "Registered discovered provider");
+    }
+
     /// Resolve the local AI inference endpoint from environment variables.
     ///
     /// Uses the same multi-tier resolution as `AIProviderConfig::from_env()`:
