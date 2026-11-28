@@ -24,6 +24,7 @@ impl JsonRpcServer {
             "ai.chat" if super::handlers_chat::is_conversation(params.as_ref()) => {
                 self.handle_chat(params).await
             }
+            "ai.cross" => self.handle_cross(params).await,
             "ai.query" | "ai.complete" | "ai.chat" | "signal.plan" => {
                 self.handle_query_ai(params).await
             }

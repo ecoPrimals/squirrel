@@ -152,6 +152,85 @@ impl JsonRpcServer {
         }
         Ok(result)
     }
+
+    /// `ai.cross`: one model speaks, the next hears what was said.
+    ///
+    /// At most four models. The first hears `message` and is weighed as
+    /// `speaker` (a person, unless told otherwise). Each later one hears the
+    /// previous answer and is weighed as a program. Thinking is off, so a
+    /// model that thinks first does not spend the reply on the thought.
+    pub(crate) async fn handle_cross(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
+        let params = params.unwrap_or(Value::Null);
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if message.is_empty() {
+            return Err(invalid("Invalid parameters: `message` is empty"));
+        }
+        let models: Vec<String> = params
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("Invalid parameters: `models` must be a list"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .take(4)
+            .map(str::to_string)
+            .collect();
+        if models.len() < 2 {
+            return Err(invalid(
+                "Invalid parameters: `models` needs at least two names",
+            ));
+        }
+        let first = params
+            .get("speaker")
+            .and_then(Value::as_str)
+            .map_or(Speaker::Human, Speaker::parse);
+        let router = self.ai_router.as_ref().ok_or_else(|| JsonRpcError {
+            code: error_codes::INTERNAL_ERROR,
+            message: "AI router not configured. Configure providers to enable AI inference."
+                .to_string(),
+            data: None,
+        })?;
+
+        let mut words = message.to_string();
+        let mut trail = Vec::with_capacity(models.len());
+        for (at, model) in models.iter().enumerate() {
+            let request = ChatRequest {
+                model: Some(model.clone()),
+                messages: vec![json!({ "role": "user", "content": words })],
+                tools: None,
+                options: Some(json!({ "num_predict": 80 })),
+                speaker: if at == 0 { first } else { Speaker::Program },
+                think: Some(false),
+            };
+            let turn = router.chat(&request, None).await.map_err(|e| JsonRpcError {
+                code: error_codes::INTERNAL_ERROR,
+                message: e.to_string(),
+                data: None,
+            })?;
+            let said = turn
+                .message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            trail.push(json!({
+                "model": turn.model,
+                "provider": turn.provider_id,
+                "said": said,
+                "note": turn.note,
+            }));
+            if !said.is_empty() {
+                words = said;
+            }
+        }
+        Ok(json!({ "trail": trail }))
+    }
 }
 
 #[cfg(test)]

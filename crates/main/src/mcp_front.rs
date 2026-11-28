@@ -251,6 +251,7 @@ impl<H: Hub + Sync> Front<H> {
         let args = params.get("arguments").unwrap_or(&empty);
         let outcome = match name {
             "ask_local_model" => self.ask_local_model(args).await,
+            "cross_models" => self.cross_models(args).await,
             "list_local_models" => self.list_local_models().await,
             "hub_health" => self
                 .hub
@@ -301,6 +302,47 @@ impl<H: Hub + Sync> Front<H> {
         Ok(format!(
             "{text}\n\n(answered by {model} through {provider}, on this machine)"
         ))
+    }
+
+    /// One model speaks, the next hears it. Both stay on this machine.
+    async fn cross_models(&self, args: &Value) -> Result<String, String> {
+        let message = text_arg(args, "message")?;
+        let models: Vec<&str> = args
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "models must be a list of model names.".to_string())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .take(4)
+            .collect();
+        if models.len() < 2 {
+            return Err("name at least two models, in the order they should speak.".to_string());
+        }
+        let answer = self
+            .hub
+            .call(
+                None,
+                "ai.cross",
+                json!({ "message": message, "models": models, "speaker": "human" }),
+            )
+            .await?;
+        let trail = answer
+            .get("trail")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if trail.is_empty() {
+            return Ok("Nobody spoke.".to_string());
+        }
+        let mut out = String::new();
+        for turn in trail {
+            let model = turn.get("model").and_then(Value::as_str).unwrap_or("?");
+            let said = turn.get("said").and_then(Value::as_str).unwrap_or("");
+            let _ = writeln!(out, "{model}: {said}");
+        }
+        Ok(out)
     }
 
     async fn list_local_models(&self) -> Result<String, String> {
@@ -525,9 +567,10 @@ fn initialize(params: &Value) -> Value {
         },
         "instructions": "Squirrel is the hub of the primals running on this machine. \
             ask_local_model puts a question to a model that runs here, so nothing in the prompt \
-            leaves the machine. list_primals and list_methods show what is running and what it \
-            can do; call_method calls a method on one of them. By default only health, identity \
-            and capability methods can be called."
+            leaves the machine. cross_models lets one model hear what another just said. \
+            list_primals and list_methods show what is running and what it can do; call_method \
+            calls a method on one of them. By default only health, identity and capability \
+            methods can be called."
     })
 }
 
@@ -549,6 +592,24 @@ fn tool_definitions() -> Value {
                     "temperature": { "type": "number", "description": "0 for the most predictable answer." }
                 },
                 "required": ["prompt"]
+            }
+        },
+        {
+            "name": "cross_models",
+            "description": "Hand one sentence along a line of models on this machine. \
+                The first answers the message. Each next one hears what the one before it said, \
+                and answers that. Nothing leaves the machine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "What the first model is asked." },
+                    "models": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Model names from list_local_models, in the order they speak. Two to four."
+                    }
+                },
+                "required": ["message", "models"]
             }
         },
         {
@@ -792,6 +853,10 @@ mod tests {
                 (None, "inference.complete") => {
                     Ok(json!({ "text": "Blue", "model": "gaia:latest", "provider": "local-ai" }))
                 }
+                (None, "ai.cross") => Ok(json!({ "trail": [
+                    { "model": "tinyllama:latest", "said": "a cool room" },
+                    { "model": "qwen3:8b", "said": "the heart heard a cool room" },
+                ] })),
                 (None, "inference.models") => Ok(json!({ "models": [
                     { "id": "local-ai", "available_models": ["gaia:latest", "qwen2.5:7b"] } ] })),
                 (None, "system.health") => {
@@ -904,7 +969,7 @@ mod tests {
         )
         .await;
         let tools = reply["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(
@@ -944,6 +1009,27 @@ mod tests {
 
         let (text, failed) = tool(&front, "ask_local_model", json!({ "prompt": "  " })).await;
         assert!(failed && text.contains("prompt"));
+    }
+
+    #[tokio::test]
+    async fn crossing_models_hands_the_line_to_the_hub() {
+        let front = front();
+        let (text, failed) = tool(
+            &front,
+            "cross_models",
+            json!({ "message": "where are you?", "models": ["tinyllama:latest", "qwen3:8b"] }),
+        )
+        .await;
+        assert!(!failed, "{text}");
+        assert!(text.contains("tinyllama:latest: a cool room"), "{text}");
+        assert!(text.contains("qwen3:8b: the heart heard a cool room"), "{text}");
+        let asked = front.hub.asked();
+        assert_eq!(asked[0].1, "ai.cross");
+        assert_eq!(asked[0].2["message"], "where are you?");
+        assert_eq!(asked[0].2["models"][1], "qwen3:8b");
+
+        let (text, failed) = tool(&front, "cross_models", json!({ "message": "hi" })).await;
+        assert!(failed && text.contains("models"), "{text}");
     }
 
     #[tokio::test]

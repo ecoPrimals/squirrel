@@ -173,6 +173,24 @@ description = "With `messages`: who wrote the last user message, `human` or `pro
 type = "boolean"
 description = "With `messages`: send each piece of text first, as an `ai.chat.delta` notification"
 
+[capabilities.ai_cross]
+method = "ai.cross"
+domain = "ai.inference"
+stability = "stable"
+description = "One model speaks, the next hears what was said. At most four, on this machine."
+[capabilities.ai_cross.input_schema]
+type = "object"
+required = ["message", "models"]
+[capabilities.ai_cross.input_schema.properties.message]
+type = "string"
+description = "What the first model is asked."
+[capabilities.ai_cross.input_schema.properties.models]
+type = "array"
+description = "Model names, in the order they speak. Two to four."
+[capabilities.ai_cross.input_schema.properties.speaker]
+type = "string"
+description = "Who wrote `message`: `human` or `program`. Later turns are weighed as a program."
+
 # --- Capability domain ---
 # stability: stable — core routing contract
 
