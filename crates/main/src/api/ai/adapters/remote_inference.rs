@@ -14,6 +14,8 @@
 //!   Ollama-compatible REST API (`/api/generate`, `/api/embeddings`).
 //!   Used when providers expose an HTTP API instead of (or alongside) UDS.
 
+pub mod chat;
+
 use super::{AiProviderAdapter, QualityTier};
 use crate::api::ai::types::{
     ImageGenerationRequest, ImageGenerationResponse, TextGenerationRequest, TextGenerationResponse,
@@ -47,15 +49,99 @@ fn inference_uds_read_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Provider id used for the engine named by `LOCAL_AI_ENDPOINT`.
+pub const LOCAL_HTTP_PROVIDER_ID: &str = "local-ai";
+
+/// Describe an Ollama-compatible HTTP engine as a provider by asking it
+/// which models it has (`GET /api/tags`).
+///
+/// The model used when a request names none is `LOCAL_AI_DEFAULT_MODEL` when
+/// the engine has it, otherwise the first model that is not an embedding
+/// model. Fails when the engine has no model that can answer.
+pub async fn local_http_provider(endpoint: &str) -> Result<RemoteProviderConfig, PrimalError> {
+    let endpoint = endpoint.trim_end_matches('/');
+    let tags = get_http_json(
+        &format!("{endpoint}/api/tags"),
+        std::time::Duration::from_secs(3),
+    )
+    .await
+    .map_err(|e| PrimalError::OperationFailed(format!("Cannot list models at {endpoint}: {e}")))?;
+
+    let wanted = std::env::var(universal_constants::env_vars::ai::local::DEFAULT_MODEL).ok();
+    let models = chat_models(&tags, wanted.as_deref());
+    if models.is_empty() {
+        return Err(PrimalError::OperationFailed(format!(
+            "Local AI at {endpoint} has no model that can answer"
+        )));
+    }
+
+    Ok(RemoteProviderConfig {
+        provider_id: LOCAL_HTTP_PROVIDER_ID.to_string(),
+        socket_path: None,
+        endpoint: Some(endpoint.to_string()),
+        models,
+        supported_tasks: vec!["text_generation".to_string(), "chat".to_string()],
+        supports_streaming: false,
+        max_context_size: 4096,
+        quality_tier: None,
+        cost_per_unit: Some(0.0),
+    })
+}
+
+/// The models of an `/api/tags` reply that can answer, `wanted` first.
+/// Embedding models are left out: they cannot complete text.
+fn chat_models(tags: &serde_json::Value, wanted: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = tags
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|m| {
+                    let family = m
+                        .get("details")
+                        .and_then(|d| d.get("family"))
+                        .and_then(|f| f.as_str())
+                        .unwrap_or_default();
+                    !family.contains("bert")
+                })
+                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                .filter(|name| !name.contains("embed"))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(wanted) = wanted {
+        // "gaia" also means "gaia:latest".
+        let tagged = format!("{wanted}:latest");
+        if let Some(at) = names.iter().position(|n| n == wanted || *n == tagged) {
+            let first = names.remove(at);
+            names.insert(0, first);
+        } else {
+            warn!(
+                model = wanted,
+                "LOCAL_AI_DEFAULT_MODEL is not among the engine's models"
+            );
+        }
+    }
+    names
+}
+
 /// Adapter that routes inference to a remote provider over UDS JSON-RPC or HTTP REST.
 pub struct RemoteInferenceAdapter {
     config: RemoteProviderConfig,
+    /// The provider's models with what each can do, and when they were asked
+    /// for (see `chat::chat_models`).
+    chat_models: tokio::sync::Mutex<Option<(std::time::Instant, Vec<chat::ChatModel>)>>,
 }
 
 impl RemoteInferenceAdapter {
     #[must_use]
     pub const fn new(config: RemoteProviderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            chat_models: tokio::sync::Mutex::const_new(None),
+        }
     }
 
     /// Model names declared at registration time.
@@ -69,6 +155,35 @@ impl RemoteInferenceAdapter {
             .supported_tasks
             .iter()
             .any(|t| t == "embedding" || t == "inference.embed" || t == "text_embedding")
+    }
+
+    /// Whether what is sent to this provider stays on this device: a Unix
+    /// socket, or an HTTP endpoint on the loopback address.
+    pub fn on_this_device(&self) -> bool {
+        let Some(endpoint) = self.config.endpoint.as_deref() else {
+            return self.config.socket_path.is_some();
+        };
+        let Some(rest) = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        // user@host:port, [v6]:port
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        let host = host_port.strip_prefix('[').map_or_else(
+            || {
+                host_port
+                    .rsplit_once(':')
+                    .map_or(host_port, |(host, _)| host)
+            },
+            |v6| v6.split(']').next().unwrap_or_default(),
+        );
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 
     /// Whether this provider was registered with an HTTP endpoint.
@@ -386,6 +501,25 @@ async fn send_http_json(
     url: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, PrimalError> {
+    let payload = serde_json::to_string(body)
+        .map_err(|e| PrimalError::Internal(format!("JSON serialize: {e}")))?;
+    http_exchange(url, Some(&payload), std::time::Duration::from_secs(120)).await
+}
+
+/// Send a GET request over raw TCP and parse the JSON response.
+async fn get_http_json(
+    url: &str,
+    patience: std::time::Duration,
+) -> Result<serde_json::Value, PrimalError> {
+    http_exchange(url, None, patience).await
+}
+
+/// One HTTP/1.1 exchange: POST when there is a payload, GET otherwise.
+async fn http_exchange(
+    url: &str,
+    payload: Option<&str>,
+    patience: std::time::Duration,
+) -> Result<serde_json::Value, PrimalError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let transport_ep = parse_http_transport_endpoint(url)
@@ -396,12 +530,14 @@ async fn send_http_json(
         _ => universal_constants::network::DEFAULT_LOCALHOST,
     };
 
-    let payload = serde_json::to_string(body)
-        .map_err(|e| PrimalError::Internal(format!("JSON serialize: {e}")))?;
-
-    let request_str = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
+    let request_str = payload.map_or_else(
+        || format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"),
+        |payload| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        },
     );
 
     let mut stream = crate::transport::connect_transport_with_timeout(
@@ -417,24 +553,114 @@ async fn send_http_json(
         .map_err(|e| PrimalError::Internal(format!("HTTP write: {e}")))?;
 
     let mut response_buf = Vec::with_capacity(8192);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        stream.read_to_end(&mut response_buf),
-    )
-    .await
-    .map_err(|_| PrimalError::Internal("HTTP read timeout".into()))?
-    .map_err(|e| PrimalError::Internal(format!("HTTP read: {e}")))?;
+    tokio::time::timeout(patience, stream.read_to_end(&mut response_buf))
+        .await
+        .map_err(|_| PrimalError::Internal("HTTP read timeout".into()))?
+        .map_err(|e| PrimalError::Internal(format!("HTTP read: {e}")))?;
 
-    let response_str = String::from_utf8_lossy(&response_buf);
-    let body_start = response_str.find("\r\n\r\n").map_or(0, |i| i + 4);
-    let body_str = &response_str[body_start..];
+    let (status, body) = split_http_response(&response_buf).map_err(PrimalError::Internal)?;
+    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
 
-    serde_json::from_str(body_str).map_err(|e| {
-        PrimalError::Internal(format!(
-            "HTTP JSON parse: {e} — body: {}",
-            &body_str[..body_str.len().min(200)]
-        ))
+    if !(200..300).contains(&status) {
+        // Ollama explains a refusal as `{"error": "..."}`; pass its words on.
+        let said = parsed
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| excerpt(&body));
+        return Err(PrimalError::Internal(format!("HTTP {status}: {said}")));
+    }
+
+    parsed.map_err(|e| {
+        PrimalError::Internal(format!("HTTP JSON parse: {e} — body: {}", excerpt(&body)))
     })
+}
+
+/// The first 200 characters of a body, for error messages.
+fn excerpt(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().take(200).collect()
+}
+
+/// Split a complete HTTP/1.1 response into its status code and body.
+///
+/// The request is sent with `Connection: close`, so `raw` is everything the
+/// server wrote. A body sent with `Transfer-Encoding: chunked` (what Ollama
+/// does for any reply over about 2 KB) is put back together; otherwise the
+/// body is what follows the headers, cut to `Content-Length` when given.
+fn split_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP response has no header end".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let body = &raw[head_end + 4..];
+
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "HTTP response has no status line".to_string())?;
+
+    let mut chunked = false;
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok();
+        }
+    }
+
+    if chunked {
+        return Ok((status, join_chunks(body)?));
+    }
+    let body = match length {
+        Some(n) if n > body.len() => {
+            return Err(format!(
+                "HTTP response cut short: {} of {n} bytes",
+                body.len()
+            ));
+        }
+        Some(n) => &body[..n],
+        None => body,
+    };
+    Ok((status, body.to_vec()))
+}
+
+/// Put a chunked body back together (RFC 9112 §7.1). Chunk extensions and
+/// trailers are skipped.
+fn join_chunks(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut whole = Vec::with_capacity(rest.len());
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "HTTP chunked body cut short: no chunk size".to_string())?;
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("HTTP chunked body: bad chunk size {size_hex:?}"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok(whole);
+        }
+        if rest.len() < size {
+            return Err(format!(
+                "HTTP chunked body cut short: {} of {size} bytes",
+                rest.len()
+            ));
+        }
+        whole.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        // Each chunk's data is followed by CRLF.
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+    }
 }
 
 /// Parse an HTTP URL into a `TransportEndpoint::Tcp` for connect.
@@ -460,4 +686,171 @@ fn parse_http_path(url: &str) -> &str {
     without_scheme
         .find('/')
         .map_or("/", |i| &without_scheme[i..])
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::{chat_models, excerpt, join_chunks, split_http_response};
+
+    #[test]
+    fn a_plain_body_is_read_to_its_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\": true}\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"ok\": true}\n");
+    }
+
+    #[test]
+    fn a_chunked_body_is_put_back_together() {
+        // What Ollama sends for a reply over ~2 KB: sizes in hex, then data.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+            b\r\n{\"response\"\r\n8;ext=1\r\n:\"Blue\"}\r\n0\r\n\r\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"response\":\"Blue\"}");
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["response"], "Blue");
+    }
+
+    #[test]
+    fn header_names_match_in_any_case() {
+        let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert_eq!(split_http_response(raw).unwrap().1, b"{}");
+    }
+
+    #[test]
+    fn the_status_of_a_refusal_is_kept() {
+        let raw = b"HTTP/1.1 404 Not Found\r\nContent-Length: 28\r\n\r\n{\"error\":\"model not found\"}\n";
+        let (status, body) = split_http_response(raw).unwrap();
+        assert_eq!(status, 404);
+        assert!(String::from_utf8_lossy(&body).contains("model not found"));
+    }
+
+    #[test]
+    fn a_body_cut_short_is_an_error_not_half_an_answer() {
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"response\":";
+        assert!(
+            split_http_response(short)
+                .unwrap_err()
+                .contains("cut short")
+        );
+
+        let short_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\n{\"response\":";
+        assert!(
+            split_http_response(short_chunk)
+                .unwrap_err()
+                .contains("cut short")
+        );
+
+        // Data arrived, but the closing zero chunk never did.
+        assert!(
+            join_chunks(b"2\r\n{}\r\n")
+                .unwrap_err()
+                .contains("cut short")
+        );
+    }
+
+    #[test]
+    fn what_is_not_http_is_refused() {
+        assert!(split_http_response(b"").is_err());
+        assert!(split_http_response(b"hello\r\n\r\nworld").is_err());
+        assert!(join_chunks(b"zz\r\n{}\r\n0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn embedding_models_are_not_offered_for_answers() {
+        let tags = serde_json::json!({"models": [
+            {"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}},
+            {"name": "all-minilm:latest", "details": {"family": "bert"}},
+            {"name": "qwen2.5:7b", "details": {"family": "qwen2"}},
+            {"name": "gaia:latest", "details": {"family": "qwen2"}},
+            {"name": "no-details:1b"},
+        ]});
+        assert_eq!(
+            chat_models(&tags, None),
+            ["qwen2.5:7b", "gaia:latest", "no-details:1b"]
+        );
+    }
+
+    #[test]
+    fn the_wanted_model_comes_first() {
+        let tags = serde_json::json!({"models": [
+            {"name": "qwen2.5:7b"}, {"name": "gaia:latest"}, {"name": "phi3:latest"},
+        ]});
+        assert_eq!(
+            chat_models(&tags, Some("gaia"))[0],
+            "gaia:latest",
+            "a bare name means :latest"
+        );
+        assert_eq!(chat_models(&tags, Some("phi3:latest"))[0], "phi3:latest");
+        // A model the engine does not have changes nothing.
+        assert_eq!(chat_models(&tags, Some("absent"))[0], "qwen2.5:7b");
+        assert!(chat_models(&serde_json::json!({}), Some("gaia")).is_empty());
+    }
+
+    /// A one-shot HTTP server on loopback that answers with `reply`.
+    async fn serve_once(reply: &'static [u8]) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = peer.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            peer.write_all(reply).await.unwrap();
+            peer.shutdown().await.ok();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        (url, served)
+    }
+
+    #[tokio::test]
+    async fn an_engine_is_described_by_its_own_model_list() {
+        // Chunked, as Ollama sends a long model list.
+        let (url, served) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+              1b\r\n{\"models\":[{\"name\":\"a:1b\"},\r\n11\r\n{\"name\":\"b:7b\"}]}\r\n0\r\n\r\n",
+        )
+        .await;
+
+        let config = super::local_http_provider(&format!("{url}/"))
+            .await
+            .unwrap();
+        let request = served.await.unwrap();
+        assert!(
+            request.starts_with("GET /api/tags HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(config.provider_id, super::LOCAL_HTTP_PROVIDER_ID);
+        assert_eq!(config.endpoint.as_deref(), Some(url.as_str()));
+        assert_eq!(config.socket_path, None);
+        assert!(config.models.contains(&"a:1b".to_string()));
+        assert!(config.models.contains(&"b:7b".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_a_model_is_not_a_provider() {
+        let (url, _served) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}").await;
+        let err = super::local_http_provider(&url).await.unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
+    }
+
+    #[test]
+    fn an_excerpt_never_cuts_a_character_in_half() {
+        // One byte, then 150 two-byte characters: byte 200 falls inside one.
+        let body = format!("a{}", "é".repeat(150));
+        let cut = excerpt(body.as_bytes());
+        assert_eq!(cut.chars().count(), 151);
+        let long = "é".repeat(400);
+        assert_eq!(excerpt(long.as_bytes()).chars().count(), 200);
+    }
 }

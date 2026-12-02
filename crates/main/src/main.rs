@@ -51,12 +51,21 @@ async fn run() -> i32 {
         Commands::Server { verbose: true, .. } => "debug",
         _ => "info",
     };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(format!("squirrel={log_level},warn"))
-        .with_target(false)
-        .with_thread_ids(true)
-        .with_line_number(true)
-        .try_init();
+    if matches!(cli.command, Commands::Mcp { .. }) {
+        // stdout carries the protocol: everything else goes to stderr.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("warn")
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(format!("squirrel={log_level},warn"))
+            .with_target(false)
+            .with_thread_ids(true)
+            .with_line_number(true)
+            .try_init();
+    }
 
     // Route to appropriate handler based on subcommand
     match cli.command {
@@ -78,6 +87,7 @@ async fn run() -> i32 {
             params,
             timeout,
         } => return run_client(socket, method, params, timeout).await,
+        Commands::Mcp { socket } => return run_mcp(socket).await,
         Commands::Doctor {
             comprehensive,
             format,
@@ -94,6 +104,35 @@ async fn run() -> i32 {
     }
 
     exit_codes::SUCCESS
+}
+
+/// Run MCP mode: serve the Model Context Protocol on stdin/stdout, answering
+/// from the Squirrel server at `socket`.
+#[cfg(unix)]
+async fn run_mcp(socket: Option<String>) -> i32 {
+    use squirrel::mcp_front::{CallPolicy, Front, SocketHub};
+    use squirrel::rpc::unix_socket;
+
+    let socket_path = socket.unwrap_or_else(|| {
+        let node_id = unix_socket::get_node_id();
+        unix_socket::get_socket_path(&node_id)
+    });
+    let front = Front::new(SocketHub::new(socket_path), CallPolicy::from_env());
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    match squirrel::mcp_front::serve(&front, stdin, tokio::io::stdout()).await {
+        Ok(()) => exit_codes::SUCCESS,
+        Err(e) => {
+            error!("MCP session ended with an error: {e}");
+            exit_codes::ERROR
+        }
+    }
+}
+
+/// MCP mode needs Unix sockets to reach the server.
+#[cfg(not(unix))]
+async fn run_mcp(_socket: Option<String>) -> i32 {
+    error!("squirrel mcp needs Unix sockets, which this platform does not have");
+    exit_codes::CONFIG_ERROR
 }
 
 /// Run client mode: connect to socket, send JSON-RPC, print response
@@ -292,8 +331,13 @@ async fn run_server(
             } else {
                 warn!("No AI providers found (query_ai will return 'not configured')");
                 info!("Set AI_PROVIDER_SOCKETS env var for capability discovery");
+                info!("The local engine will be tried again as it starts");
             }
-            Some(Arc::new(router))
+            let router = Arc::new(router);
+            if provider_count == 0 {
+                router.catch_up_local_engine();
+            }
+            Some(router)
         }
         Err(e) => {
             warn!("AI router initialization failed: {e}");
@@ -386,7 +430,9 @@ async fn run_server(
                                 tokio::spawn(
                                     BaseChannel::with_defaults(transport)
                                         .execute(srv.serve())
-                                        .for_each(|resp| async { tokio::spawn(resp); }),
+                                        .for_each(|resp| async {
+                                            tokio::spawn(resp);
+                                        }),
                                 );
                             }
                             Err(e) => {

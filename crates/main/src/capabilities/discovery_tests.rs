@@ -188,6 +188,209 @@ mod unix_tests {
         assert_eq!(p.metadata.get("k").map(String::as_str), Some("v"));
     }
 
+    /// A peer that answers each connection from a script: for every
+    /// connection it reads one request (after the two preamble bytes when
+    /// `expects_preamble`), records the method asked, and writes `reply`.
+    async fn scripted_peer(
+        sock_path: &std::path::Path,
+        script: Vec<(bool, serde_json::Value)>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(sock_path).expect("bind");
+        tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for (expects_preamble, reply) in script {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                if expects_preamble {
+                    stream.read_exact(&mut [0u8; 2]).await.expect("preamble");
+                }
+                // Bytes, not a String: the preamble is not UTF-8.
+                let mut line = Vec::new();
+                BufReader::new(&mut stream)
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .expect("read");
+                // A request that still carries the preamble is not JSON.
+                let method = serde_json::from_slice::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from))
+                    .unwrap_or_else(|| "(unreadable)".to_string());
+                asked.push(method);
+                let mut out = serde_json::to_string(&reply).expect("serialize");
+                out.push('\n');
+                stream.write_all(out.as_bytes()).await.expect("write");
+                stream.flush().await.expect("flush");
+            }
+            asked
+        })
+    }
+
+    /// Two sockets that never answer, further apart than the number probed
+    /// at once, used to cost one timeout each. They cost one together, and
+    /// the answers still come back in the order the sockets were found.
+    #[tokio::test]
+    async fn silent_sockets_cost_one_timeout_between_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let total = PROBES_AT_ONCE + 8;
+        let silent_at = [0, total - 1];
+        let mut sockets = Vec::new();
+        // Bound and never accepted from: a connection is taken into the
+        // backlog and then nothing is ever said.
+        let mut silent = Vec::new();
+        for i in 0..total {
+            let path = dir.path().join(format!("peer{i}.sock"));
+            if silent_at.contains(&i) {
+                silent.push(tokio::net::UnixListener::bind(&path).expect("bind"));
+            } else {
+                scripted_peer(
+                    &path,
+                    vec![(
+                        true,
+                        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                            "methods": [format!("peer{i}.hello")]
+                        }}),
+                    )],
+                )
+                .await;
+            }
+            sockets.push(path);
+        }
+
+        let one_timeout = TimeoutConfig::global().health_check_timeout();
+        let started = std::time::Instant::now();
+        let mut probed = probe_side_by_side(sockets, dir.path()).await;
+        let took = started.elapsed();
+        assert!(
+            took < one_timeout + one_timeout / 2,
+            "took {took:?}, with a timeout of {one_timeout:?}"
+        );
+
+        drop(silent);
+
+        probed.sort_by_key(|(found_at, _)| *found_at);
+        assert_eq!(probed.len(), total);
+        for (i, (found_at, probe)) in probed.iter().enumerate() {
+            assert_eq!(*found_at, i);
+            if silent_at.contains(&i) {
+                assert!(probe.is_err(), "peer{i} never answers");
+            } else {
+                let provider = probe.as_ref().expect("an answering peer");
+                assert_eq!(provider.capabilities, [format!("peer{i}.hello")]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_question_is_the_one_every_primal_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("barracuda.sock");
+        let peer = scripted_peer(
+            &sock_path,
+            vec![(
+                true,
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "primal": "barracuda", "version": "1.2.3",
+                    "methods": ["stream.open", "stream.read"]
+                }}),
+            )],
+        )
+        .await;
+
+        let p = probe_socket(&sock_path).await.expect("probe");
+        assert_eq!(peer.await.expect("peer"), ["capabilities.list"]);
+        assert_eq!(p.id, "barracuda.sock");
+        assert_eq!(p.capabilities, ["stream.open", "stream.read"]);
+        assert_eq!(
+            p.metadata.get("primal").map(String::as_str),
+            Some("barracuda")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_cannot_parse_the_preamble_is_asked_again_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("beardog.sock");
+        let peer = scripted_peer(
+            &sock_path,
+            vec![
+                // First try: the preamble is still in front of the request.
+                (
+                    false,
+                    serde_json::json!({"jsonrpc": "2.0", "id": null,
+                        "error": {"code": -32700, "message": "Parse error"}}),
+                ),
+                // Second try, plain.
+                (
+                    false,
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1,
+                        "result": {"methods": ["crypto.sign"]}}),
+                ),
+            ],
+        )
+        .await;
+
+        let p = probe_socket(&sock_path).await.expect("probe");
+        assert_eq!(p.capabilities, ["crypto.sign"]);
+        assert_eq!(
+            peer.await.expect("peer"),
+            ["(unreadable)", "capabilities.list"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_knows_only_the_old_name_is_still_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("old.sock");
+        let not_found = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32601, "message": "Method not found"}});
+        let peer = scripted_peer(
+            &sock_path,
+            vec![
+                (true, not_found.clone()),
+                (false, not_found),
+                (
+                    true,
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1,
+                        "result": {"capabilities": ["old.thing"]}}),
+                ),
+            ],
+        )
+        .await;
+
+        let p = probe_socket(&sock_path).await.expect("probe");
+        assert_eq!(p.capabilities, ["old.thing"]);
+        assert_eq!(
+            peer.await.expect("peer"),
+            [
+                "capabilities.list",
+                "capabilities.list",
+                "capability.discover"
+            ]
+        );
+    }
+
+    #[test]
+    fn capability_names_reads_every_shape_primals_answer_in() {
+        // `methods` is the complete list and wins over `capabilities`.
+        let both = serde_json::json!({"methods": ["a.one", "a.two"], "capabilities": ["a"]});
+        assert_eq!(capability_names(&both), ["a.one", "a.two"]);
+        // Names only under `capabilities`.
+        let flat = serde_json::json!({"capabilities": ["storage.get", "storage.put"]});
+        assert_eq!(capability_names(&flat), ["storage.get", "storage.put"]);
+        // Groups that carry their methods.
+        let grouped = serde_json::json!({"capabilities": [
+            {"type": "compute", "methods": ["compute.run"]},
+            {"type": "gpu", "methods": ["gpu.info", "gpu.bench"]},
+        ]});
+        assert_eq!(
+            capability_names(&grouped),
+            ["compute.run", "gpu.info", "gpu.bench"]
+        );
+        // Nothing usable.
+        assert!(capability_names(&serde_json::json!({})).is_empty());
+        assert!(capability_names(&serde_json::json!({"capabilities": 3})).is_empty());
+    }
+
     #[tokio::test]
     async fn probe_socket_jsonrpc_error_returns_probe_failed() {
         let dir = tempfile::tempdir().expect("tempdir");

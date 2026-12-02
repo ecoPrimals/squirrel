@@ -18,17 +18,23 @@
 //! let router = AiRouter::new().await?;
 //! ```
 
-use super::adapters::{AiProvider, AiProviderAdapter};
+use super::adapters::{AiProvider, AiProviderAdapter, ChatRequest, ChatTurn, OnPiece};
 use super::constraint_router::select_provider_with_constraints;
-use super::dignity::{DignityCheckRequest, DignityEnforcementLevel, DignityGuard};
+use super::dignity::{
+    Cue, DignityCheckRequest, DignityEnforcementLevel, DignityEvaluator, DignityGuard, Speaker,
+    Weighed, cues, judge_messages, read_judgement, weighing_is_on,
+};
 use super::selector::{ProviderInfo, ProviderSelector};
 use super::types::{
     ActionRequirements, ImageGenerationRequest, ImageGenerationResponse, TextGenerationRequest,
     TextGenerationResponse,
 };
 use crate::error::PrimalError;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 use universal_constants::network::resolve_capability_unix_socket;
@@ -46,28 +52,22 @@ pub struct AiRouter {
 
     /// Maximum retry attempts
     max_retries: usize,
+
+    /// How a dignity concern is handled. `None`: as the environment says
+    /// ([`super::dignity::DIGNITY_ENFORCEMENT_ENV`]), read at each request.
+    dignity_level: Option<DignityEnforcementLevel>,
+
+    /// What the weighing of cued messages came to, so that a message that
+    /// is sent again (every turn of an agent's loop sends the same last
+    /// user message) is weighed and told of once.
+    weighed: std::sync::Mutex<HashMap<u64, Weighed>>,
 }
 
-/// Run dignity check (wateringHole/sovereignty guard). Behavior depends on
-/// [`super::dignity::DIGNITY_ENFORCEMENT_ENV`] (`warn` | `enforce` | `audit`).
-fn run_dignity_check(
-    prompt: &str,
-    model: Option<&str>,
-    context: Option<&str>,
-) -> Result<(), PrimalError> {
-    let guard = DignityGuard::with_enforcement(DignityEnforcementLevel::from_env());
-    let request = DignityCheckRequest {
-        prompt,
-        model,
-        context,
-    };
-    guard.guard(&request).map_err(|violation| {
-        PrimalError::SecurityError(format!(
-            "Dignity check failed (wateringHole/sovereignty guard): {}",
-            violation.result.explanation
-        ))
-    })
-}
+/// How long the weighing model is waited for. Loading a model takes a while.
+const WEIGHING_TIME: Duration = Duration::from_secs(45);
+
+/// How many weighed messages are remembered.
+const WEIGHED_KEPT: usize = 512;
 
 /// Unix socket path for the local compute capability (`COMPUTE_SOCKET` → tiered resolution).
 #[inline]
@@ -102,7 +102,52 @@ impl AiRouter {
             selector: Arc::new(ProviderSelector::new()),
             enable_retry: true,
             max_retries: 2,
+            dignity_level: None,
+            weighed: std::sync::Mutex::default(),
         })
+    }
+
+    /// The local engine is often not listening yet when squirrel starts, on a
+    /// boot. When nothing was found, keep trying the configured local endpoint
+    /// and register it when it answers.
+    pub fn catch_up_local_engine(self: &Arc<Self>) {
+        let Some(endpoint) = Self::resolve_local_ai_endpoint() else {
+            return;
+        };
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            for wait in [2_u64, 5, 10, 20, 30, 60] {
+                if router.provider_count().await > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                if router.provider_count().await > 0 {
+                    return;
+                }
+                match Self::probe_local_ai_endpoint(&endpoint).await {
+                    Ok(provider) => {
+                        let id = provider.provider_id().to_string();
+                        router.install(provider).await;
+                        info!(provider = %id, "Local engine came up after startup and was registered");
+                        return;
+                    }
+                    Err(e) => warn!("Local engine at {endpoint} still not answering ({e})"),
+                }
+            }
+        });
+    }
+
+    /// Put a provider discovery just found into the list, replacing one with
+    /// the same id.
+    async fn install(&self, provider: Arc<AiProvider>) {
+        let id = provider.provider_id().to_string();
+        let mut providers = self.providers.write().await;
+        if let Some(pos) = providers.iter().position(|p| p.provider_id() == id) {
+            providers[pos] = provider;
+        } else {
+            providers.push(provider);
+        }
+        info!(provider = %id, total = providers.len(), "Registered discovered provider");
     }
 
     /// Resolve the local AI inference endpoint from environment variables.
@@ -124,7 +169,9 @@ impl AiRouter {
     /// `.sock`), delegates to `create_universal_adapter_from_path`.
     /// If it is an HTTP URL, performs a TCP probe to verify the server is
     /// listening and prefers a compute-primal Unix socket (`COMPUTE_SOCKET` /
-    /// tiered resolution) when present for local inference.
+    /// tiered resolution) when present for local inference. When no such
+    /// socket wraps the server, it is used directly over HTTP as an
+    /// Ollama-compatible engine.
     pub(crate) async fn probe_local_ai_endpoint(
         endpoint: &str,
     ) -> Result<Arc<AiProvider>, PrimalError> {
@@ -135,6 +182,7 @@ impl AiRouter {
         }
 
         // HTTP URL — extract host:port and probe
+        let http_url = endpoint;
         let url = url::Url::parse(endpoint).map_err(|e| {
             PrimalError::Configuration(format!("Invalid LOCAL_AI_ENDPOINT URL: {e}"))
         })?;
@@ -170,15 +218,19 @@ impl AiRouter {
             }
         }
 
-        // No compute primal socket wrapping the HTTP endpoint.
-        // UniversalAiAdapter only works with Unix sockets; registering an
-        // HTTP URL as a socket_path would cause every request to fail with
-        // "No such file or directory".  Skip and let the HTTP-based adapters
-        // handle the endpoint via the service mesh instead.
-        Err(PrimalError::OperationFailed(format!(
-            "Local AI at {endpoint} is reachable but no compute primal Unix socket wraps it. \
-             Use the OpenAI adapter (OPENAI_API_KEY + OPENAI_BASE_URL) to \
-             route through the service mesh http.request capability instead."
+        // No compute primal socket wraps the HTTP endpoint: speak to it
+        // directly, the way `inference.register_provider` does for an
+        // Ollama-compatible engine. UniversalAiAdapter only works with Unix
+        // sockets, so the HTTP adapter is the one that fits.
+        let config = super::adapters::remote_inference::local_http_provider(http_url).await?;
+        info!(
+            "Wired LOCAL_AI_ENDPOINT {} directly over HTTP ({} models, default {})",
+            http_url,
+            config.models.len(),
+            config.models.first().map_or("none", String::as_str)
+        );
+        Ok(Arc::new(AiProvider::RemoteInference(
+            super::adapters::RemoteInferenceAdapter::new(config),
         )))
     }
 
@@ -197,7 +249,14 @@ impl AiRouter {
     ) -> Result<ImageGenerationResponse, PrimalError> {
         info!("Routing image generation request: '{}'", request.prompt);
 
-        run_dignity_check(&request.prompt, None, None)?;
+        self.dignity(
+            &DignityCheckRequest {
+                prompt: &request.prompt,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
 
         let provider_infos = self.get_image_generation_providers().await?;
 
@@ -229,10 +288,7 @@ impl AiRouter {
 
         match provider.generate_image(request.clone()).await {
             Ok(response) => {
-                info!(
-                    "Image generation successful via {}",
-                    selected.provider_name
-                );
+                info!("Image generation successful via {}", selected.provider_name);
                 Ok(response)
             }
             Err(e) => {
@@ -316,7 +372,15 @@ impl AiRouter {
             request.max_tokens
         );
 
-        run_dignity_check(&request.prompt, request.model.as_deref(), None)?;
+        self.dignity(
+            &DignityCheckRequest {
+                prompt: &request.prompt,
+                model: request.model.as_deref(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
 
         let providers = self.providers.read().await;
 
@@ -374,6 +438,254 @@ impl AiRouter {
         );
 
         provider.generate_text(request.clone()).await
+    }
+
+    /// Continue a conversation with messages and tools.
+    ///
+    /// The provider is the first that listed the model when it registered.
+    /// A model nobody listed (pulled since, perhaps) and a request that
+    /// names none go to the first provider that can chat, which answers with
+    /// its default model or says it does not have that one.
+    pub async fn chat(
+        &self,
+        request: &ChatRequest,
+        on_piece: Option<OnPiece<'_>>,
+    ) -> Result<ChatTurn, PrimalError> {
+        // The last user message is looked at, with the model's turn it
+        // answers. What a concern has to say goes back with the turn.
+        fn written_by(message: &serde_json::Value, role: &str) -> bool {
+            message.get("role").and_then(|r| r.as_str()) == Some(role)
+        }
+        fn text(message: &serde_json::Value) -> Option<&str> {
+            message.get("content").and_then(|c| c.as_str())
+        }
+        let last_user = request.messages.iter().rposition(|m| written_by(m, "user"));
+        let concern = if let Some(at) = last_user
+            && let Some(asked) = request.messages.get(at).and_then(text)
+        {
+            let before = request.messages[..at]
+                .iter()
+                .rev()
+                .find(|m| written_by(m, "assistant"))
+                .and_then(text);
+            self.dignity(
+                &DignityCheckRequest {
+                    prompt: asked,
+                    model: request.model.as_deref(),
+                    context: None,
+                    speaker: request.speaker,
+                    before,
+                },
+                request.options.as_ref(),
+            )
+            .await?
+        } else {
+            None
+        };
+
+        // Not held while the model answers: that can take minutes, and a
+        // provider registering meanwhile must not wait for it.
+        let able: Vec<Arc<AiProvider>> = {
+            let providers = self.providers.read().await;
+            providers.iter().filter(|p| p.can_chat()).cloned().collect()
+        };
+        let provider = request
+            .model
+            .as_deref()
+            .and_then(|model| able.iter().find(|p| p.lists_model(model)))
+            .or_else(|| able.first())
+            .ok_or_else(|| {
+                PrimalError::OperationFailed(
+                    "No provider here can chat with messages and tools. Set LOCAL_AI_ENDPOINT to an Ollama-compatible engine."
+                        .to_string(),
+                )
+            })?;
+        info!(
+            provider = provider.provider_id(),
+            model = request.model.as_deref().unwrap_or("(default)"),
+            messages = request.messages.len(),
+            "Routing chat"
+        );
+        let mut turn = provider.chat(request, on_piece).await?;
+        if let Some(concern) = concern {
+            turn.note = Some(match turn.note.take() {
+                Some(other) => format!("{other} {concern}"),
+                None => concern,
+            });
+        }
+        Ok(turn)
+    }
+
+    /// Look at a message on its way to a model (see [`super::dignity`]).
+    ///
+    /// Words in it that call for a closer look have it weighed, once, by a
+    /// model on this device. `Ok(Some(note))`: a concern was found and the
+    /// request goes on; the note is for whoever asked, and is given the
+    /// first time only. `Err`: the request is refused (under `enforce`).
+    async fn dignity(
+        &self,
+        request: &DignityCheckRequest<'_>,
+        options: Option<&serde_json::Value>,
+    ) -> Result<Option<String>, PrimalError> {
+        let refused = |violation: super::dignity::DignityViolation| {
+            PrimalError::SecurityError(format!(
+                "Dignity check failed (wateringHole/sovereignty guard): {}",
+                violation.result.explanation
+            ))
+        };
+        let guard = DignityGuard::with_enforcement(
+            self.dignity_level
+                .unwrap_or_else(DignityEnforcementLevel::from_env),
+        );
+        let found = cues(request.prompt);
+        if found.is_empty() {
+            return guard.guard(request, &found, None).map_err(refused);
+        }
+
+        let key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (
+                request.prompt,
+                request.before,
+                request.speaker,
+                request.model,
+            )
+                .hash(&mut hasher);
+            hasher.finish()
+        };
+        let known = self
+            .weighed
+            .lock()
+            .ok()
+            .and_then(|kept| kept.get(&key).cloned());
+        if let Some(known) = known {
+            // Said and told the first time. A refusal stays a refusal.
+            let result = DignityEvaluator.settle(request, &found, Some(&known));
+            return if result.passed || !guard.refuses() {
+                Ok(None)
+            } else {
+                Err(refused(super::dignity::DignityViolation { result }))
+            };
+        }
+
+        let weighed = self.weigh(request, &found, options).await;
+        if let Ok(mut kept) = self.weighed.lock() {
+            if kept.len() >= WEIGHED_KEPT {
+                kept.clear();
+            }
+            kept.insert(key, weighed.clone());
+        }
+        guard
+            .guard(request, &found, Some(&weighed))
+            .map_err(refused)
+    }
+
+    /// Have a model on this device weigh a cued message in its context.
+    ///
+    /// The model the request is for is asked when a provider on this device
+    /// has it (it is loaded, or about to be, and keeps its context size);
+    /// else the first such provider's own default. A provider that is not
+    /// on this device is never asked: the message stays here.
+    async fn weigh(
+        &self,
+        request: &DignityCheckRequest<'_>,
+        found: &[Cue],
+        options: Option<&serde_json::Value>,
+    ) -> Weighed {
+        if !weighing_is_on() {
+            return Weighed::NotWeighed("weighing is switched off".to_string());
+        }
+        let here: Vec<Arc<AiProvider>> = {
+            let providers = self.providers.read().await;
+            providers
+                .iter()
+                .filter(|p| p.can_chat() && p.on_this_device())
+                .cloned()
+                .collect()
+        };
+        let same = request.model.and_then(|model| {
+            here.iter()
+                .find(|p| p.lists_model(model))
+                .map(|p| (p, model))
+        });
+        let (provider, model) = match (same, here.first()) {
+            (Some((provider, model)), _) => (provider, Some(model)),
+            (None, Some(provider)) => (provider, None),
+            (None, None) => {
+                return Weighed::NotWeighed("no model on this device can be asked".to_string());
+            }
+        };
+
+        let mut engine = serde_json::json!({ "temperature": 0, "num_predict": 240 });
+        if model.is_some()
+            && let Some(size) = options.and_then(|o| o.get("num_ctx"))
+        {
+            // Asked with another context size, the engine would load the
+            // model anew, and once more for the chat that follows.
+            engine["num_ctx"] = size.clone();
+        }
+        let ask = ChatRequest {
+            model: model.map(str::to_owned),
+            messages: judge_messages(request, found),
+            tools: None,
+            options: Some(engine),
+            speaker: Speaker::Program,
+            // A model that thinks first would spend its answer on the thought.
+            think: Some(false),
+        };
+        match tokio::time::timeout(WEIGHING_TIME, provider.chat(&ask, None)).await {
+            Err(_) => Weighed::NotWeighed("the weighing model did not answer in time".to_string()),
+            Ok(Err(e)) => {
+                Weighed::NotWeighed(format!("the weighing model could not be asked ({e})"))
+            }
+            Ok(Ok(turn)) => turn
+                .message
+                .get("content")
+                .and_then(|c| c.as_str())
+                .and_then(read_judgement)
+                .map_or_else(
+                    || {
+                        Weighed::NotWeighed(
+                            "the weighing model's answer could not be read".to_string(),
+                        )
+                    },
+                    Weighed::Judged,
+                ),
+        }
+    }
+
+    /// Every model that can chat, with its provider and whether it can call
+    /// tools: `(provider id, model, tools)`. A provider that does not answer
+    /// is left out.
+    pub async fn chat_models(&self) -> Vec<(String, String, bool)> {
+        let able: Vec<Arc<AiProvider>> = {
+            let providers = self.providers.read().await;
+            providers.iter().filter(|p| p.can_chat()).cloned().collect()
+        };
+        let mut all = Vec::new();
+        for provider in able {
+            match provider.chat_models().await {
+                Ok(models) => all.extend(
+                    models
+                        .into_iter()
+                        .map(|m| (provider.provider_id().to_string(), m.name, m.tools)),
+                ),
+                Err(e) => warn!(
+                    provider = provider.provider_id(),
+                    "cannot list its models: {e}"
+                ),
+            }
+        }
+        all
+    }
+
+    /// The model a chat request that names none is answered by.
+    pub async fn default_chat_model(&self) -> Option<String> {
+        let providers = self.providers.read().await;
+        providers
+            .iter()
+            .find(|p| p.can_chat())
+            .and_then(|p| p.available_model_names().into_iter().next())
     }
 
     /// Map adapter quality tier to selector quality tier.
@@ -532,6 +844,8 @@ impl Default for AiRouter {
             selector: Arc::new(ProviderSelector::new()),
             enable_retry: true,
             max_retries: 2,
+            dignity_level: None,
+            weighed: std::sync::Mutex::default(),
         }
     }
 }
@@ -545,10 +859,23 @@ impl AiRouter {
             selector: Arc::new(ProviderSelector::new()),
             enable_retry: true,
             max_retries: 2,
+            dignity_level: None,
+            weighed: std::sync::Mutex::default(),
         }
+    }
+
+    /// The same router, handling dignity concerns at `level` whatever the
+    /// environment says (unit tests only).
+    pub(crate) fn with_dignity_for_test(mut self, level: DignityEnforcementLevel) -> Self {
+        self.dignity_level = Some(level);
+        self
     }
 }
 
 #[cfg(test)]
 #[path = "router_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "router_dignity_tests.rs"]
+mod dignity_tests;

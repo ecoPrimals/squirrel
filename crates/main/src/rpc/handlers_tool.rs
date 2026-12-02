@@ -72,6 +72,18 @@ impl JsonRpcServer {
             }
         }
 
+        // One of Squirrel's own methods: `tool.list` advertises them, so
+        // `tool.execute` runs them.
+        if !executor.available_tools.contains_key(tool_name)
+            && self
+                .capability_registry
+                .capabilities
+                .iter()
+                .any(|c| c.method == tool_name)
+        {
+            return self.execute_own_method(tool_name, args).await;
+        }
+
         info!("Executing local tool: {tool_name}");
         let args_str = serde_json::to_string(&args).map_err(|e| JsonRpcError {
             code: error_codes::INVALID_PARAMS,
@@ -96,6 +108,38 @@ impl JsonRpcServer {
                 data: Some(serde_json::json!({ "tool": tool_name })),
             }),
         }
+    }
+
+    /// Run one of Squirrel's own JSON-RPC methods as a tool.
+    ///
+    /// The method goes through the same gate as a direct call. The answer
+    /// comes back in the `tool.execute` envelope with the method's result as
+    /// `output`; a failure is the method's own JSON-RPC error.
+    async fn execute_own_method(&self, method: &str, args: Value) -> Result<Value, JsonRpcError> {
+        // `tool.execute` through `tool.execute` would only go in circles.
+        if super::jsonrpc_types::normalize_method(method) == "tool.execute" {
+            return Err(JsonRpcError {
+                code: error_codes::INVALID_PARAMS,
+                message: "tool.execute cannot run itself".to_string(),
+                data: Some(serde_json::json!({ "tool": method })),
+            });
+        }
+        super::method_gate::check_dispatch(method)?;
+
+        info!("Executing own method as tool: {method}");
+        let params = match &args {
+            Value::Object(map) if map.is_empty() => None,
+            Value::Null => None,
+            _ => Some(args),
+        };
+        let output = Box::pin(self.dispatch_jsonrpc_method(method, params)).await?;
+        Ok(serde_json::json!({
+            "tool": method,
+            "success": true,
+            "output": output,
+            "error": null,
+            "timestamp": chrono::Utc::now().to_rfc3339()
+        }))
     }
 
     /// Forward a `tool.execute` call to a remote primal via Unix socket.
@@ -279,6 +323,97 @@ impl JsonRpcServer {
 mod tests {
     use crate::rpc::JsonRpcServer;
     use crate::rpc::jsonrpc_server::error_codes;
+
+    /// Every tool `tool.list` calls built-in must run through `tool.execute`
+    /// (or fail with the method's own complaint about its arguments) — never
+    /// with "not found".
+    #[tokio::test]
+    async fn every_listed_builtin_can_be_executed() {
+        let server = JsonRpcServer::new("/tmp/sq-tool-listed.sock".to_string());
+        let listed = server.handle_list_tools().await.expect("tool.list");
+        let tools = listed["tools"].as_array().expect("tools");
+        assert!(tools.len() > 4, "the list includes Squirrel's own methods");
+
+        // Leave out the ones that scan sockets or reach other primals; a
+        // unit test must not go looking around the machine it runs on.
+        let reaches_out = |name: &str| {
+            name.starts_with("discovery.")
+                || name.starts_with("capabilities.discover")
+                || name.starts_with("capability.discover")
+                || name.starts_with("provenance.")
+                || name.starts_with("dag.")
+                || name.starts_with("anchoring.")
+                || name.starts_with("attribution.")
+                || name.starts_with("membrane.")
+                || name.starts_with("signal.")
+                || name.starts_with("ai.")
+                || name.starts_with("inference.")
+                || name.starts_with("context.")
+                || name == "tool.list"
+        };
+
+        let mut ran = 0;
+        for tool in tools {
+            let name = tool["name"].as_str().expect("name");
+            if tool["source"] != "Builtin" || reaches_out(name) || name == "tool.execute" {
+                continue;
+            }
+            let outcome = server
+                .handle_execute_tool(Some(serde_json::json!({ "tool": name, "args": {} })))
+                .await;
+            if let Err(e) = &outcome {
+                assert!(
+                    !e.message.to_lowercase().contains("not found"),
+                    "{name} is listed but tool.execute says: {}",
+                    e.message
+                );
+            }
+            ran += 1;
+        }
+        assert!(ran > 4, "only {ran} listed tools were tried");
+    }
+
+    #[tokio::test]
+    async fn an_own_method_answers_in_the_tool_envelope() {
+        let server = JsonRpcServer::new("/tmp/sq-tool-own.sock".to_string());
+        let out = server
+            .handle_execute_tool(Some(serde_json::json!({ "tool": "identity.get" })))
+            .await
+            .expect("identity.get as a tool");
+        assert_eq!(out["tool"], "identity.get");
+        assert_eq!(out["success"], true);
+        assert_eq!(out["output"]["primal"], "squirrel");
+    }
+
+    #[tokio::test]
+    async fn tool_execute_does_not_run_itself() {
+        let server = JsonRpcServer::new("/tmp/sq-tool-self.sock".to_string());
+        let err = server
+            .handle_execute_tool(Some(serde_json::json!({
+                "tool": "tool.execute",
+                "args": { "tool": "tool.execute" }
+            })))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("cannot run itself") || err.message.contains("not found"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_is_still_refused() {
+        let server = JsonRpcServer::new("/tmp/sq-tool-unknown.sock".to_string());
+        let outcome = server
+            .handle_execute_tool(Some(serde_json::json!({ "tool": "no.such.tool" })))
+            .await;
+        let refused = match outcome {
+            Err(_) => true,
+            Ok(v) => v["success"] == false,
+        };
+        assert!(refused);
+    }
 
     #[tokio::test]
     async fn execute_tool_rejects_missing_params() {

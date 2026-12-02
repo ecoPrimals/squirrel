@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::jsonrpc_server::{JsonRpcError, JsonRpcResponse, JsonRpcServer, error_codes};
-use super::method_gate::{CallerContext, MethodGate};
 use crate::security::rate_limiter::types::EndpointType;
 
 impl JsonRpcServer {
@@ -192,9 +191,7 @@ impl JsonRpcServer {
         let params = obj.get("params").filter(|p| !p.is_null()).cloned();
 
         // JH-0/JH-2: pre-dispatch capability gate
-        let gate = MethodGate::permissive();
-        let caller_ctx = CallerContext::anonymous();
-        if let Err(gate_err) = gate.check_with_context(method_str, &caller_ctx) {
+        if let Err(gate_err) = super::method_gate::check_dispatch(method_str) {
             if is_notification {
                 return None;
             }

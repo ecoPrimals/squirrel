@@ -144,16 +144,22 @@ requiring AI capabilities.
 
 ## Human Dignity Evaluation
 
-AI routing operations pass through `DignityEvaluator` checks:
+Words are cues, not findings. A listed word in a message only calls for a closer look; what is found depends on who wrote the message, what it answers and what it asks.
 
-| Check | What |
-|-------|------|
-| Discrimination risk | Flags operations involving employment, credit, housing, insurance, criminal justice |
-| Human oversight | Requires human-in-the-loop for high-stakes decisions |
-| Manipulation prevention | Detects urgency, scarcity, and dark-pattern language |
-| Explainability | Flags black-box models used for consequential decisions |
+| Step | What |
+|------|------|
+| Cues | Listed words about work, housing, credit, access, or hurry, matched as whole words. A cue alone flags nothing and refuses nothing. |
+| Weighing | A model on this device (loopback or unix socket only) reads the cued message with its writer (`speaker`: human, program, unknown) and the turn it answers, and says `neither`, `decision` or `pressure` with a reason. Each message is weighed once. |
+| Settling | Only a weighed concern is a finding. `decision`: the model is asked to decide about a person's work, housing, credit or access. `pressure`: words meant to push a person into acting without a reason. |
 
-`DignityGuard` wraps the evaluator with configurable enforcement (block vs warn).
+| Finding | Flags |
+|---------|-------|
+| `decision` | Discrimination risk; missing human oversight when a program asks or the context says automated; missing explanation for a model that cannot explain itself |
+| `pressure` | Manipulation risk |
+
+`DignityGuard` settles by `SQUIRREL_DIGNITY_ENFORCEMENT`: `warn` (default) and `audit` tell the concern as a `note` on the answer, `enforce` refuses the request. A message that could not be weighed passes in every mode. `SQUIRREL_DIGNITY_WEIGHING=off` turns the weighing off, and then nothing is flagged.
+
+Limits: a message with no listed word is never looked at; the weighing is one model's reading and can be wrong, small models (3B) often are; what a model answers back is not read; an engine on another device is never asked to weigh. The guard logs the cues, the writer and the outcome, never the message; on a concern the outcome includes the weighing model's one-line reason, which can restate what was asked.
 
 ## Zero-Copy Patterns
 
@@ -240,7 +246,7 @@ Production code uses `tracing` (`info!`, `warn!`, `error!`, `debug!`).
 | 4-Format Capability Parsing | flat, object, nested, double-nested response formats |
 | Primal Names | `primal_names::*` machine IDs + `display` submodule for all 13 ecosystem primals |
 | Spring Tool Discovery | `spring_tools::SpringToolDiscovery` — runtime MCP tool aggregation from domain springs; `SpringToolDef` aligned with biomeOS `McpToolDefinition` V251 |
-| Human Dignity | `DignityEvaluator` + `DignityGuard` for AI operation checks |
+| Human Dignity | `DignityEvaluator` + `DignityGuard`: word cues, weighed in context by a model on this device before anything is flagged |
 | BYOB Deploy Graphs | `graphs/squirrel_ai_niche.toml` + `ai_continuous_tick.toml` — primalSpring-compatible BYOB niche graphs |
 | NicheDeployGraph Types | Wire-compatible with primalSpring `deploy.rs` — `[graph]` + `[[graph.node]]` TOML format |
 | Graph Handlers | `graph.parse` + `graph.validate` — RPC endpoints for graph introspection |

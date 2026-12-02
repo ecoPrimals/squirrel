@@ -237,8 +237,13 @@ impl JsonRpcServer {
     /// `inference.register_provider` and accurate embedding support flags.
     pub(crate) async fn handle_inference_models(
         &self,
-        _params: Option<Value>,
+        params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
+        let wants_chat = params
+            .as_ref()
+            .and_then(|p| p.get("chat"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let router = self.ai_router.as_ref().ok_or_else(|| JsonRpcError {
             code: error_codes::INTERNAL_ERROR,
             message: "No inference providers configured".into(),
@@ -263,7 +268,28 @@ impl JsonRpcServer {
             })
             .collect();
 
-        Ok(serde_json::json!({ "models": models }))
+        let mut answer = serde_json::json!({ "models": models });
+
+        // `{"chat": true}`: also every model that can hold a conversation,
+        // as the engines have them now, each with whether it can call tools.
+        // Asked for because it costs a question to the engine per model
+        // (kept for a minute).
+        if wants_chat {
+            let chat_models: Vec<Value> = router
+                .chat_models()
+                .await
+                .into_iter()
+                .map(|(provider, name, tools)| {
+                    serde_json::json!({ "name": name, "provider": provider, "tools": tools })
+                })
+                .collect();
+            answer["chat_models"] = Value::Array(chat_models);
+            answer["default_chat_model"] = router
+                .default_chat_model()
+                .await
+                .map_or(Value::Null, Value::String);
+        }
+        Ok(answer)
     }
 
     /// Handle `inference.register_provider` — register a spring as an inference backend.

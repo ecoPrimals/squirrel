@@ -51,7 +51,7 @@ documentation = "https://sporeprint.primals.eco/lab/"
 
 [workspace.dependencies]
 # Core dependencies - shared across workspace
-tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process", "io-std"] }
 thiserror = "1.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -122,6 +122,9 @@ serde_bytes = "0.11"
 # tokio-tungstenite: REMOVED — Tower Atomic pattern; WebSocket provided by Songbird service mesh via IPC
 # zstd/flate2/lz4_flex: REMOVED — CompressionFormat is metadata-only (no codec wired).
 # Eliminates zstd-sys (C dep) from --all-features builds. Re-add when codecs are implemented.
+
+# Canonical ecosystem types from cellMembrane
+cellmembrane-types = { path = "../../protoKarya/cellMembrane/crates/cellmembrane-types", version = "0.1.0" }
 
 # Internal crate dependencies
 squirrel-ai-tools = { path = "crates/tools/ai-tools", version = "0.1.0" }

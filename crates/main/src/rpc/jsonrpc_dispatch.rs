@@ -20,6 +20,11 @@ impl JsonRpcServer {
         let method = normalize_method(original_method);
         match method {
             // AI domain — semantic names (preferred)
+            // A conversation (`messages`), not one prompt.
+            "ai.chat" if super::handlers_chat::is_conversation(params.as_ref()) => {
+                self.handle_chat(params).await
+            }
+            "ai.cross" => self.handle_cross(params).await,
             "ai.query" | "ai.complete" | "ai.chat" | "signal.plan" => {
                 self.handle_query_ai(params).await
             }

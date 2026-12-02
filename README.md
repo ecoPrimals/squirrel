@@ -20,7 +20,7 @@ See [ORIGIN.md](ORIGIN.md) for the full story of how Squirrel was built using co
 - AI task routing and provider selection (cost, quality, latency)
 - MCP protocol coordination
 - Context window management (`context.create` / `context.update` / `context.summarize`)
-- Human dignity evaluation on AI operations (discrimination, manipulation, oversight)
+- Human dignity evaluation on AI operations: listed words are cues, weighed in context by a model on this device before anything is flagged
 - Session management and configuration
 - Capability registry ([`config/capability_registry.toml`](config/capability_registry.toml))
 - Deploy graph ([`squirrel_deploy.toml`](squirrel_deploy.toml))
@@ -199,7 +199,7 @@ provider is discovered. No primal dependency is hard-gated.
 - Typed errors via `thiserror`; `.context()` on all key error paths
 - Zero-copy patterns: `Arc<str>`, `bytes::Bytes`, `Cow<str>` on hot paths
 - Capability-based discovery (no hardcoded primal names — `CapabilityIdentifier` replaces enum)
-- Human dignity evaluation on AI operations (discrimination, manipulation, oversight checks)
+- Human dignity evaluation on AI operations: listed words are cues, weighed in context by a model on this device before anything is flagged
 - Property-based testing via `proptest` for serialization invariants
 - Dev credentials env-only (no hardcoded secrets in source)
 

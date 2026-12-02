@@ -283,6 +283,73 @@ impl JsonRpcServer {
         }
     }
 
+    /// Answer one request line, writing whatever its handler tells the caller
+    /// on the way (see [`super::progress`]) before the answer is returned.
+    ///
+    /// A handler that asked for the caller to be watched is dropped, and with
+    /// it whatever it was waiting for, when the caller hangs up. So a model
+    /// stops writing when nobody is reading any more.
+    async fn answer_telling(
+        &self,
+        reader: &mut BufReader<UniversalTransport>,
+        line: &str,
+    ) -> Result<Option<String>> {
+        use super::progress::{self, Told};
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (caller, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let work = progress::scope(caller, self.handle_request_or_batch(line));
+        tokio::pin!(work);
+        let mut watching = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                Some(note) = told.recv() => match note {
+                    Told::Line(mut out) => {
+                        out.push('\n');
+                        let to = reader.get_mut();
+                        to.write_all(out.as_bytes())
+                            .await
+                            .context("Failed to write JSON-RPC notification")?;
+                        to.flush()
+                            .await
+                            .context("Failed to flush JSON-RPC notification")?;
+                    }
+                    Told::WatchCaller => watching = true,
+                },
+                answer = &mut work => {
+                    // Everything told is written before the answer.
+                    while let Ok(note) = told.try_recv() {
+                        if let Told::Line(mut out) = note {
+                            out.push('\n');
+                            reader
+                                .get_mut()
+                                .write_all(out.as_bytes())
+                                .await
+                                .context("Failed to write JSON-RPC notification")?;
+                        }
+                    }
+                    return Ok(answer);
+                }
+                waiting = reader.fill_buf(), if watching => match waiting {
+                    // Nobody to answer: the loop finds the connection closed
+                    // at its next read and ends as for any caller that left.
+                    Ok([]) => {
+                        debug!("Caller hung up while its request was being answered");
+                        return Ok(None);
+                    }
+                    // The caller's next request: it waits its turn, and the
+                    // caller is plainly still there.
+                    Ok(_) => watching = false,
+                    Err(e) => {
+                        return Err(e).context("Caller's connection failed during a request");
+                    }
+                },
+            }
+        }
+    }
+
     /// Handle JSON-RPC loop after processing first line.
     pub(super) async fn handle_jsonrpc_with_first_line(
         &self,
@@ -291,7 +358,7 @@ impl JsonRpcServer {
     ) -> Result<()> {
         let switch_session_id = self.detect_btsp_switch(&first_line);
 
-        if let Some(response_json) = self.handle_request_or_batch(&first_line).await {
+        if let Some(response_json) = self.answer_telling(&mut reader, &first_line).await? {
             let mut out = response_json;
             out.push('\n');
             reader
@@ -403,7 +470,7 @@ impl JsonRpcServer {
                 Ok(_) => {
                     let switch_session_id = self.detect_btsp_switch(&line);
 
-                    if let Some(response_json) = self.handle_request_or_batch(&line).await {
+                    if let Some(response_json) = self.answer_telling(&mut reader, &line).await? {
                         let mut out = response_json;
                         out.push('\n');
                         reader
