@@ -29,9 +29,34 @@ use std::io::{self, BufRead, Write};
 
 // Sovereign endpoints — the gate IS the organism. Port CRUSHED to :80.
 // Klein face: cis=trans. No seams. Chipmunk poles + squirrel wire.
-const MEMBRANE: &str = "http://127.0.0.1";
-const SIGNAL: &str = "http://127.0.0.1";
-const NEUTRON: &str = "http://127.0.0.1";
+//
+// ENV override: MEMBRANE_URL, SIGNAL_URL, NEUTRON_URL
+// On eastGate (localhost IS the membrane) these aren't needed.
+// On northGate / any remote node, set MEMBRANE_URL=http://192.168.4.244:8080
+//
+// Architecture:  _ telephone pole (relay/campfire)
+//               /|\  chipmunks run AROUND it (vertical)
+//                |   squirrels run ALONG the wire (horizontal)
+//           ----___----___----  2 squirrels per wire
+//               |           |
+//              _|_         _|_  relays = campfires
+//             / | \       / | \
+//            chipmunks   chipmunks
+//
+// cellMembrane = golgiBody = 0 → oO → O  (vesicle growing)
+fn membrane() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("MEMBRANE_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+fn signal() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("SIGNAL_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+fn neutron() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("NEUTRON_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+// macros removed — using membrane(), signal(), neutron() functions directly
 
 fn fetch(url: &str) -> Value {
     match ureq::get(url)
@@ -72,10 +97,10 @@ fn tools_list() -> Value {
 
 fn feed_url(name: &str) -> Option<String> {
     let url = match name {
-        "negentropy" => format!("{SIGNAL}/negentropy.json"),
-        "now" => format!("{MEMBRANE}/now.json"),
-        "journal" => format!("{MEMBRANE}/journal-today.json"),
-        "human_notes" => format!("{MEMBRANE}/human-notes-today.json"),
+        "negentropy" => format!("{}/negentropy.json", signal()),
+        "now" => format!("{}/now.json", membrane()),
+        "journal" => format!("{}/journal-today.json", membrane()),
+        "human_notes" => format!("{}/human-notes-today.json", membrane()),
         "dashboard" | "human" | "chipmunk" | "topology" | "braid" | "scan_sweep_sort"
         | "totality" | "subgraphs" | "seo" | "stories" | "page_stories"
         | "visitor_stories" | "campfire" | "dialogue" | "dialogue_depth"
@@ -83,7 +108,7 @@ fn feed_url(name: &str) -> Option<String> {
         | "pulse" | "signals" | "silicon_eye" | "self_remainder" | "tope_sort"
         | "touches" | "bingo_cube" | "pi_manifest" | "outreach" | "pollen" => {
             let kebab = name.replace('_', "-");
-            format!("{MEMBRANE}/{kebab}.json")
+            format!("{}/{kebab}.json", membrane())
         }
         _ => return None,
     };
@@ -91,7 +116,7 @@ fn feed_url(name: &str) -> Option<String> {
 }
 
 fn handle_counts() -> String {
-    let now = fetch(&format!("{MEMBRANE}/now.json"));
+    let now = fetch(&format!("{}/now.json", membrane()));
     if now.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"error": now["error"], "hint": "membrane unreachable"})).unwrap();
     }
@@ -139,7 +164,7 @@ fn handle_counts() -> String {
 
 fn handle_journal(args: &Value) -> String {
     let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-    let data = fetch(&format!("{MEMBRANE}/journal-today.json"));
+    let data = fetch(&format!("{}/journal-today.json", membrane()));
     if data.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"message": "Journal unreachable.", "error": data["error"]})).unwrap();
     }
@@ -155,7 +180,7 @@ fn handle_journal(args: &Value) -> String {
 
 fn handle_notes(args: &Value) -> String {
     let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let data = fetch(&format!("{MEMBRANE}/human-notes-today.json"));
+    let data = fetch(&format!("{}/human-notes-today.json", membrane()));
     if data.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"message": "No notes available.", "error": data["error"]})).unwrap();
     }
@@ -187,7 +212,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
         }
         "observe_membrane" => {
             // Compact: fetch now.json for the observe view
-            let now = fetch(&format!("{MEMBRANE}/now.json"));
+            let now = fetch(&format!("{}/now.json", membrane()));
             serde_json::to_string_pretty(&now).unwrap()
         }
         "raw_feed" => {
@@ -201,13 +226,13 @@ fn handle_tool(name: &str, args: &Value) -> String {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("all");
             let mut result = json!({});
             if kind == "pages" || kind == "all" {
-                result["page_stories"] = fetch(&format!("{MEMBRANE}/page-stories.json"));
+                result["page_stories"] = fetch(&format!("{}/page-stories.json", membrane()));
             }
             if kind == "visitors" || kind == "all" {
-                result["visitor_stories"] = fetch(&format!("{MEMBRANE}/visitor-stories.json"));
+                result["visitor_stories"] = fetch(&format!("{}/visitor-stories.json", membrane()));
             }
             if kind == "campfire" || kind == "all" {
-                result["campfire"] = fetch(&format!("{MEMBRANE}/campfire.json"));
+                result["campfire"] = fetch(&format!("{}/campfire.json", membrane()));
             }
             serde_json::to_string_pretty(&result).unwrap()
         }
@@ -223,7 +248,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
                     let mut summary = json!({});
                     for (k, p) in [("inbox", "neutron-inbox"), ("notes", "neutron-notes"),
                                     ("reminders", "neutron-reminders"), ("chat", "neutron-chat")] {
-                        let d = fetch(&format!("{NEUTRON}/api/discuss?page={p}"));
+                        let d = fetch(&format!("{}/api/discuss?page={p}", neutron()));
                         let total = d["total"].as_u64().unwrap_or(0);
                         let comments = d["comments"].as_array();
                         let latest = comments
@@ -240,7 +265,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
                 }
                 _ => return serde_json::to_string(&json!({"error": "Unknown channel"})).unwrap(),
             };
-            let d = fetch(&format!("{NEUTRON}/api/discuss?page={page}"));
+            let d = fetch(&format!("{}/api/discuss?page={page}", neutron()));
             let total = d["total"].as_u64().unwrap_or(0);
             let comments = d["comments"].as_array().cloned().unwrap_or_default();
             let msgs: Vec<Value> = comments.iter().rev().take(last_n).map(|c| json!({
@@ -268,7 +293,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
             };
             let author = args.get("author").and_then(|v| v.as_str()).unwrap_or("membrane-lens");
             let payload = json!({"page": page, "author": author, "body": body});
-            match ureq::post(&format!("{NEUTRON}/api/discuss"))
+            match ureq::post(&format!("{}/api/discuss", neutron()))
                 .set("Content-Type", "application/json")
                 .set("User-Agent", "membrane-lens/1.0")
                 .timeout(std::time::Duration::from_secs(10))
@@ -370,7 +395,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
         "imprint_log" => {
             // Read the imprint log from webpi — crawlers that touched the blackwall
             let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(20);
-            let data = fetch(&format!("{MEMBRANE}/data/imprints.json"));
+            let data = fetch(&format!("{}/data/imprints.json", membrane()));
             if data.get("error").is_some() {
                 serde_json::to_string_pretty(&json!({
                     "note": "Imprint log is in webpi memory — not yet persisted to JSON feed",
@@ -384,9 +409,9 @@ fn handle_tool(name: &str, args: &Value) -> String {
             }
         }
         "particle_model" => {
-            let now = fetch(&format!("{MEMBRANE}/now.json"));
-            let notes = fetch(&format!("{NEUTRON}/api/discuss?page=neutron-notes"));
-            let inbox = fetch(&format!("{NEUTRON}/api/discuss?page=neutron-inbox"));
+            let now = fetch(&format!("{}/now.json", membrane()));
+            let notes = fetch(&format!("{}/api/discuss?page=neutron-notes", neutron()));
+            let inbox = fetch(&format!("{}/api/discuss?page=neutron-inbox", neutron()));
             serde_json::to_string_pretty(&json!({
                 "atom": "the membrane IS an atom",
                 "nucleus": {
