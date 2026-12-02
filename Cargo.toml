@@ -115,7 +115,7 @@ serde_bytes = "0.11"
 # Eliminates zstd-sys (C dep) from --all-features builds. Re-add when codecs are implemented.
 
 # Canonical ecosystem types from cellMembrane
-cellmembrane-types = { path = "../../gardens/cellMembrane/crates/cellmembrane-types", version = "0.1.0" }
+cellmembrane-types = { path = "../../protoKarya/cellMembrane/crates/cellmembrane-types", version = "0.1.0" }
 
 # Internal crate dependencies
 squirrel-ai-tools = { path = "crates/tools/ai-tools", version = "0.1.0" }
