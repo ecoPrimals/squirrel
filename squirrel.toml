@@ -1,0 +1,32 @@
+# Squirrel — dogfood LOCAL tissue + OpenRouter online · Ultra = big brother
+# Precedence: env SQUIRREL_* / OPENROUTER_API_KEY / LOCAL_AI_ENDPOINT > this file
+
+[server]
+daemon = false
+max_connections = 100
+request_timeout_secs = 60
+
+[ai]
+enabled = true
+enable_retry = true
+max_retries = 2
+# HOUSE (intra)
+preferred_model = "gaia-tissue-code:2026-11-13"
+local_endpoint = "http://127.0.0.1:11434/v1"
+# ONLINE (OpenRouter · key name Squirrel MCP · tracking key_LCTDx38azeEFhJSF)
+openrouter_base = "https://openrouter.ai/api/v1"
+# BIG BROTHER = Cursor Ultra plan (outside squirrel process)
+
+[logging]
+level = "info"
+json = false
+
+[discovery]
+announce_capabilities = true
+capabilities = [
+  "ai.query",
+  "ai.complete",
+  "context.create",
+  "tool.execute",
+  "tool.list",
+]
