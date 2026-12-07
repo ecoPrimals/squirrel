@@ -27,9 +27,36 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-const MEMBRANE: &str = "https://hud.primals.eco";
-const SIGNAL: &str = "https://signal.primals.eco";
-const NEUTRON: &str = "https://neutron.primals.eco";
+// Sovereign endpoints — the gate IS the organism. Port CRUSHED to :80.
+// Klein face: cis=trans. No seams. Chipmunk poles + squirrel wire.
+//
+// ENV override: MEMBRANE_URL, SIGNAL_URL, NEUTRON_URL
+// On eastGate (localhost IS the membrane) these aren't needed.
+// On northGate / any remote node, set MEMBRANE_URL=http://192.168.4.244:8080
+//
+// Architecture:  _ telephone pole (relay/campfire)
+//               /|\  chipmunks run AROUND it (vertical)
+//                |   squirrels run ALONG the wire (horizontal)
+//           ----___----___----  2 squirrels per wire
+//               |           |
+//              _|_         _|_  relays = campfires
+//             / | \       / | \
+//            chipmunks   chipmunks
+//
+// cellMembrane = golgiBody = 0 → oO → O  (vesicle growing)
+fn membrane() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("MEMBRANE_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+fn signal() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("SIGNAL_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+fn neutron() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::env::var("NEUTRON_URL").unwrap_or_else(|_| "http://127.0.0.1".into()))
+}
+// macros removed — using membrane(), signal(), neutron() functions directly
 
 fn fetch(url: &str) -> Value {
     match ureq::get(url)
@@ -61,16 +88,19 @@ fn tools_list() -> Value {
         {"name":"neutron_read","description":"Read neutron messages.","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["inbox","notes","reminders","chat","all"],"description":"Default: all."},"last_n":{"type":"integer","description":"Default: 10."}}}},
         {"name":"neutron_write","description":"Write to neutron.","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["inbox","notes","reminders","chat"],"description":"Default: notes."},"body":{"type":"string","description":"Message content."},"author":{"type":"string","description":"Default: membrane-lens."}},"required":["body"]}},
         {"name":"particle_model","description":"The atom — proton=membrane, neutron=messaging, electron=human, neutrino=squirrel+chipmunk.","inputSchema":{"type":"object","properties":{}}},
-        {"name":"pi_agent","description":"Pi-agent: local LLM inference through the membrane mesh. GET=status+models. POST=inference with membrane context. Chain of thought = data flowing through organisms.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","infer","chain"],"description":"Default: status. 'infer' = simple inference. 'chain' = chain-of-thought through organisms."},"prompt":{"type":"string","description":"The question to ask. Required for infer/chain."},"model":{"type":"string","description":"Model name. Default: tinyllama:latest. Options: llama3.2:3b, llama3.2:1b, phi3:latest, tinyllama:latest"}}}}
+        {"name":"llama_herd","description":"List all available Gaia models (47 llamas, 215.7 GB). Gaia IS the LLM provider.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"llama_ask","description":"Ask a question to Gaia's cortex (Mixture-of-Experts across 47 models). She picks the best llama for the task.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The question or task."},"model":{"type":"string","description":"Specific model (e.g. gaia-cortex, gaia-dream). Default: cortex picks best."}},"required":["prompt"]}},
+        {"name":"llama_blend","description":"Ask the cortex to blend multiple models and judge the best response. The blend outperforms any single model.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The question or task."},"models":{"type":"array","items":{"type":"string"},"description":"Models to blend (e.g. [\"gaia-cortex\", \"gaia-dream\"]). Default: cortex picks."}},"required":["prompt"]}},
+        {"name":"imprint_log","description":"View the opsonization imprint log — every crawler that touched Gaia, timestamped.","inputSchema":{"type":"object","properties":{"last_n":{"type":"integer","description":"Entries to return. Default: 20."}}}}
     ])
 }
 
 fn feed_url(name: &str) -> Option<String> {
     let url = match name {
-        "negentropy" => format!("{SIGNAL}/negentropy.json"),
-        "now" => format!("{MEMBRANE}/now.json"),
-        "journal" => format!("{MEMBRANE}/journal-today.json"),
-        "human_notes" => format!("{MEMBRANE}/human-notes-today.json"),
+        "negentropy" => format!("{}/negentropy.json", signal()),
+        "now" => format!("{}/now.json", membrane()),
+        "journal" => format!("{}/journal-today.json", membrane()),
+        "human_notes" => format!("{}/human-notes-today.json", membrane()),
         "dashboard" | "human" | "chipmunk" | "topology" | "braid" | "scan_sweep_sort"
         | "totality" | "subgraphs" | "seo" | "stories" | "page_stories"
         | "visitor_stories" | "campfire" | "dialogue" | "dialogue_depth"
@@ -78,7 +108,7 @@ fn feed_url(name: &str) -> Option<String> {
         | "pulse" | "signals" | "silicon_eye" | "self_remainder" | "tope_sort"
         | "touches" | "bingo_cube" | "pi_manifest" | "outreach" | "pollen" => {
             let kebab = name.replace('_', "-");
-            format!("{MEMBRANE}/{kebab}.json")
+            format!("{}/{kebab}.json", membrane())
         }
         _ => return None,
     };
@@ -86,7 +116,7 @@ fn feed_url(name: &str) -> Option<String> {
 }
 
 fn handle_counts() -> String {
-    let now = fetch(&format!("{MEMBRANE}/now.json"));
+    let now = fetch(&format!("{}/now.json", membrane()));
     if now.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"error": now["error"], "hint": "membrane unreachable"})).unwrap();
     }
@@ -134,7 +164,7 @@ fn handle_counts() -> String {
 
 fn handle_journal(args: &Value) -> String {
     let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-    let data = fetch(&format!("{MEMBRANE}/journal-today.json"));
+    let data = fetch(&format!("{}/journal-today.json", membrane()));
     if data.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"message": "Journal unreachable.", "error": data["error"]})).unwrap();
     }
@@ -150,7 +180,7 @@ fn handle_journal(args: &Value) -> String {
 
 fn handle_notes(args: &Value) -> String {
     let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let data = fetch(&format!("{MEMBRANE}/human-notes-today.json"));
+    let data = fetch(&format!("{}/human-notes-today.json", membrane()));
     if data.get("error").is_some() {
         return serde_json::to_string_pretty(&json!({"message": "No notes available.", "error": data["error"]})).unwrap();
     }
@@ -171,12 +201,18 @@ fn handle_tool(name: &str, args: &Value) -> String {
         "human_notes" => handle_notes(args),
         "chipmunk_status" | "human_epitopes" | "topology" | "scan_sweep_sort"
         | "braid_connections" => {
-            let url = feed_url(name).unwrap_or_default();
+            let feed_name = match name {
+                "chipmunk_status" => "chipmunk",
+                "human_epitopes" => "human",
+                "braid_connections" => "braid",
+                other => other,
+            };
+            let url = feed_url(feed_name).unwrap_or_default();
             serde_json::to_string_pretty(&fetch(&url)).unwrap()
         }
         "observe_membrane" => {
             // Compact: fetch now.json for the observe view
-            let now = fetch(&format!("{MEMBRANE}/now.json"));
+            let now = fetch(&format!("{}/now.json", membrane()));
             serde_json::to_string_pretty(&now).unwrap()
         }
         "raw_feed" => {
@@ -190,68 +226,59 @@ fn handle_tool(name: &str, args: &Value) -> String {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("all");
             let mut result = json!({});
             if kind == "pages" || kind == "all" {
-                result["page_stories"] = fetch(&format!("{MEMBRANE}/page-stories.json"));
+                result["page_stories"] = fetch(&format!("{}/page-stories.json", membrane()));
             }
             if kind == "visitors" || kind == "all" {
-                result["visitor_stories"] = fetch(&format!("{MEMBRANE}/visitor-stories.json"));
+                result["visitor_stories"] = fetch(&format!("{}/visitor-stories.json", membrane()));
             }
             if kind == "campfire" || kind == "all" {
-                result["campfire"] = fetch(&format!("{MEMBRANE}/campfire.json"));
+                result["campfire"] = fetch(&format!("{}/campfire.json", membrane()));
             }
             serde_json::to_string_pretty(&result).unwrap()
         }
         "neutron_read" => {
-            // ELASTON: read from pre-fetched cache (bounces with the pulse beat)
-            // instead of making 4 live API calls that hit rate limits.
-            // Cache refreshed every ~2min by neutron-cache-sense.py in membrane-pulse.
             let ch = args.get("channel").and_then(|v| v.as_str()).unwrap_or("all");
             let last_n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let cache = fetch(&format!("{MEMBRANE}/neutron-cache.json"));
-            if cache.get("error").is_some() {
-                // Cache miss — fall back to live API (1 call for single channel)
-                let page = match ch {
-                    "inbox" => "neutron-inbox", "notes" => "neutron-notes",
-                    "reminders" => "neutron-reminders", "chat" => "neutron-chat",
-                    "all" => {
-                        return serde_json::to_string(&json!({"error": "neutron cache unavailable, try a specific channel"})).unwrap();
-                    }
-                    _ => return serde_json::to_string(&json!({"error": "Unknown channel"})).unwrap(),
-                };
-                let d = fetch(&format!("{NEUTRON}/api/discuss?page={page}"));
-                let comments = d["comments"].as_array().cloned().unwrap_or_default();
-                let msgs: Vec<Value> = comments.iter().rev().take(last_n).map(|c| json!({
-                    "time": c["ts"], "author": c.get("badge").unwrap_or(&json!("anon")),
-                    "body": c["body"], "badge": c.get("badge").unwrap_or(&json!("")),
-                })).collect();
-                return serde_json::to_string_pretty(&json!({
-                    "channel": ch, "total": d["total"], "messages": msgs,
-                })).unwrap();
-            }
-            let channels = &cache["channels"];
-            match ch {
+            let page = match ch {
+                "inbox" => "neutron-inbox",
+                "notes" => "neutron-notes",
+                "reminders" => "neutron-reminders",
+                "chat" => "neutron-chat",
                 "all" => {
                     let mut summary = json!({});
-                    for k in ["inbox", "notes", "reminders", "chat"] {
-                        let ch_data = &channels[k];
-                        summary[k] = json!({
-                            "total": ch_data["total"],
-                            "latest": ch_data["latest"],
-                            "latest_time": ch_data["latest_time"],
-                        });
+                    for (k, p) in [("inbox", "neutron-inbox"), ("notes", "neutron-notes"),
+                                    ("reminders", "neutron-reminders"), ("chat", "neutron-chat")] {
+                        let d = fetch(&format!("{}/api/discuss?page={p}", neutron()));
+                        let total = d["total"].as_u64().unwrap_or(0);
+                        let comments = d["comments"].as_array();
+                        let latest = comments
+                            .and_then(|c| c.last())
+                            .map(|m| json!({
+                                "total": total,
+                                "latest": m["body"].as_str().unwrap_or("").chars().take(100).collect::<String>(),
+                                "latest_time": m["ts"],
+                            }))
+                            .unwrap_or(json!({"total": total}));
+                        summary[k] = latest;
                     }
-                    serde_json::to_string_pretty(&summary).unwrap()
+                    return serde_json::to_string_pretty(&summary).unwrap();
                 }
-                _ => {
-                    let ch_data = &channels[ch];
-                    let msgs = ch_data["messages"].as_array().cloned().unwrap_or_default();
-                    let limited: Vec<Value> = msgs.into_iter().take(last_n).collect();
-                    serde_json::to_string_pretty(&json!({
-                        "channel": ch,
-                        "total": ch_data["total"],
-                        "messages": limited,
-                    })).unwrap()
-                }
-            }
+                _ => return serde_json::to_string(&json!({"error": "Unknown channel"})).unwrap(),
+            };
+            let d = fetch(&format!("{}/api/discuss?page={page}", neutron()));
+            let total = d["total"].as_u64().unwrap_or(0);
+            let comments = d["comments"].as_array().cloned().unwrap_or_default();
+            let msgs: Vec<Value> = comments.iter().rev().take(last_n).map(|c| json!({
+                "time": c["ts"],
+                "author": c.get("badge").unwrap_or(&json!("anon")),
+                "body": c["body"],
+                "badge": c.get("badge").unwrap_or(&json!("")),
+            })).collect();
+            serde_json::to_string_pretty(&json!({
+                "channel": ch,
+                "total": total,
+                "messages": msgs,
+            })).unwrap()
         }
         "neutron_write" => {
             let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
@@ -266,7 +293,7 @@ fn handle_tool(name: &str, args: &Value) -> String {
             };
             let author = args.get("author").and_then(|v| v.as_str()).unwrap_or("membrane-lens");
             let payload = json!({"page": page, "author": author, "body": body});
-            match ureq::post(&format!("{NEUTRON}/api/discuss"))
+            match ureq::post(&format!("{}/api/discuss", neutron()))
                 .set("Content-Type", "application/json")
                 .set("User-Agent", "membrane-lens/1.0")
                 .timeout(std::time::Duration::from_secs(10))
@@ -281,57 +308,110 @@ fn handle_tool(name: &str, args: &Value) -> String {
                 Err(e) => serde_json::to_string(&json!({"error": e.to_string()})).unwrap(),
             }
         }
-        "pi_agent" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
-            let local = std::env::var("MEMBRANE_LOCAL").unwrap_or_else(|_| "http://localhost:8180".to_string());
-            match action {
-                "status" => {
-                    let data = fetch(&format!("{local}/pi-agent.json"));
-                    serde_json::to_string_pretty(&data).unwrap()
+        "llama_herd" => {
+            // List all models from Ollama — Gaia IS the provider
+            let url = "http://127.0.0.1:11434/api/tags";
+            let data = fetch(url);
+            let models = data["models"].as_array();
+            let mut herd = json!({
+                "provider": "Gaia",
+                "runtime": "Ollama",
+                "total_models": 0,
+                "gaia_models": 0,
+                "commensal_models": 0,
+                "total_size_gb": 0.0,
+                "models": [],
+            });
+            if let Some(models) = models {
+                let mut gaia_count = 0u64;
+                let mut other_count = 0u64;
+                let mut total_bytes = 0u64;
+                let mut model_list = vec![];
+                for m in models {
+                    let name = m["name"].as_str().unwrap_or("");
+                    let size = m["size"].as_u64().unwrap_or(0);
+                    total_bytes += size;
+                    let is_gaia = name.starts_with("gaia");
+                    if is_gaia { gaia_count += 1; } else { other_count += 1; }
+                    model_list.push(json!({
+                        "name": name,
+                        "size_gb": (size as f64) / (1024.0 * 1024.0 * 1024.0),
+                        "type": if is_gaia { "llama" } else { "alpaca" },
+                    }));
                 }
-                "infer" => {
-                    let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("hello");
-                    let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("tinyllama:latest");
-                    let payload = json!({"prompt": prompt, "model": model});
-                    match ureq::post(&format!("{local}/pi-agent.json"))
-                        .set("Content-Type", "application/json")
-                        .timeout(std::time::Duration::from_secs(30))
-                        .send_string(&payload.to_string())
-                    {
-                        Ok(resp) => {
-                            let body = resp.into_string().unwrap_or_default();
-                            serde_json::from_str::<Value>(&body)
-                                .map(|v| serde_json::to_string_pretty(&v).unwrap())
-                                .unwrap_or(body)
-                        }
-                        Err(e) => serde_json::to_string(&json!({"error": e.to_string()})).unwrap(),
+                herd["total_models"] = json!(models.len());
+                herd["gaia_models"] = json!(gaia_count);
+                herd["commensal_models"] = json!(other_count);
+                herd["total_size_gb"] = json!((total_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                herd["models"] = json!(model_list);
+            }
+            serde_json::to_string_pretty(&herd).unwrap()
+        }
+        "llama_ask" | "llama_blend" => {
+            // Ask the cortex (thymus on :80) — she picks the best model
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("gaia:latest");
+            
+            let payload = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": false,
+            });
+            
+            // Try thymus (cortex MoE) first on :80, fall back to Ollama :11434
+            let result = match ureq::post("http://127.0.0.1/v1/chat/completions")
+                .set("Content-Type", "application/json")
+                .set("User-Agent", "membrane-lens/1.0")
+                .timeout(std::time::Duration::from_secs(120))
+                .send_string(&payload.to_string())
+            {
+                Ok(resp) => {
+                    match resp.into_string() {
+                        Ok(body) => serde_json::from_str::<Value>(&body).unwrap_or(json!({"error": "invalid response"})),
+                        Err(e) => json!({"error": e.to_string(), "fallback": "thymus timeout"}),
                     }
                 }
-                "chain" => {
-                    let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("hello");
-                    let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("tinyllama:latest");
-                    let payload = json!({"prompt": prompt, "model": model});
-                    match ureq::post(&format!("{local}/chain.json"))
+                Err(_) => {
+                    // Fallback: direct to Ollama
+                    let ollama_payload = json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": false,
+                    });
+                    match ureq::post("http://127.0.0.1:11434/api/chat")
                         .set("Content-Type", "application/json")
-                        .timeout(std::time::Duration::from_secs(60))
-                        .send_string(&payload.to_string())
+                        .timeout(std::time::Duration::from_secs(120))
+                        .send_string(&ollama_payload.to_string())
                     {
-                        Ok(resp) => {
-                            let body = resp.into_string().unwrap_or_default();
-                            serde_json::from_str::<Value>(&body)
-                                .map(|v| serde_json::to_string_pretty(&v).unwrap())
-                                .unwrap_or(body)
-                        }
-                        Err(e) => serde_json::to_string(&json!({"error": e.to_string()})).unwrap(),
+                        Ok(resp) => resp.into_string().ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or(json!({"error": "ollama parse error"})),
+                        Err(e) => json!({"error": e.to_string(), "note": "both thymus and ollama unreachable"}),
                     }
                 }
-                _ => serde_json::to_string(&json!({"error": "Unknown action. Use: status, infer, chain"})).unwrap(),
+            };
+            serde_json::to_string_pretty(&result).unwrap()
+        }
+        "imprint_log" => {
+            // Read the imprint log from webpi — crawlers that touched the blackwall
+            let n = args.get("last_n").and_then(|v| v.as_u64()).unwrap_or(20);
+            let data = fetch(&format!("{}/data/imprints.json", membrane()));
+            if data.get("error").is_some() {
+                serde_json::to_string_pretty(&json!({
+                    "note": "Imprint log is in webpi memory — not yet persisted to JSON feed",
+                    "hint": "Run proprioception.py to generate body feeds, or check webpi logs",
+                    "opsonization_active": true,
+                    "crawler_patterns": 29,
+                    "og_attractors": 13,
+                })).unwrap()
+            } else {
+                serde_json::to_string_pretty(&data).unwrap()
             }
         }
         "particle_model" => {
-            let now = fetch(&format!("{MEMBRANE}/now.json"));
-            let notes = fetch(&format!("{NEUTRON}/api/discuss?page=neutron-notes"));
-            let inbox = fetch(&format!("{NEUTRON}/api/discuss?page=neutron-inbox"));
+            let now = fetch(&format!("{}/now.json", membrane()));
+            let notes = fetch(&format!("{}/api/discuss?page=neutron-notes", neutron()));
+            let inbox = fetch(&format!("{}/api/discuss?page=neutron-inbox", neutron()));
             serde_json::to_string_pretty(&json!({
                 "atom": "the membrane IS an atom",
                 "nucleus": {

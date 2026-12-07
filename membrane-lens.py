@@ -32,23 +32,18 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-# LOCAL-FIRST: Read from eastGate's own data server
-# Falls back to primals.eco subdomains if local is unreachable
+# LOCAL-FIRST with public Pages fallback — squirrel brings HUD/tube to life when MCP is agentic.
+# eastGate data server when home; else nestgate.io Pages snaps (live genetics mirror).
 import os
-_LOCAL = os.environ.get("MEMBRANE_LOCAL", "http://localhost:8080/data")
-# OLD CLOUD PATTERN (golgi VPS) — DEAD, absorbed into cellMembrane
-# _REMOTE_MEMBRANE = "https://connect.primals.eco"   # DEAD
-# _REMOTE_SIGNAL = "https://signal.primals.eco"       # DEAD
-# _REMOTE_NEUTRON = "https://neutron.primals.eco"     # DEAD
-# Everything is LOCAL now — cellMembrane IS the cloud
-_REMOTE_MEMBRANE = _LOCAL  # fallback = same as local
-_REMOTE_SIGNAL = _LOCAL
-_REMOTE_NEUTRON = _LOCAL
+_PAGES = "https://ecoprimals.github.io/nestgate.io"
+_LOCAL = os.environ.get("MEMBRANE_LOCAL") or os.environ.get("MEMBRANE_URL") or "http://localhost:8080"
+_REMOTE_MEMBRANE = os.environ.get("MEMBRANE_REMOTE", _PAGES)
+_REMOTE_SIGNAL = os.environ.get("SIGNAL_REMOTE", _PAGES)
+_REMOTE_NEUTRON = os.environ.get("NEUTRON_REMOTE", _PAGES)
 
-# Use local by default — eastGate IS the membrane
 MEMBRANE = _LOCAL
-SIGNAL = _LOCAL
-NEUTRON = _LOCAL
+SIGNAL = os.environ.get("SIGNAL_URL", _LOCAL)
+NEUTRON = os.environ.get("NEUTRON_URL", _LOCAL)
 GATE = os.environ.get("GAIA_GATE", "http://localhost:8443")
 GATE_DATA = os.environ.get("GAIA_GATE_DATA", "/opt/Gaia/data/neutron")
 
@@ -293,21 +288,35 @@ TOOLS = [
 # ═══ FETCH ═══
 
 def fetch(url):
-    """Fetch data — tries local first, falls back to remote if local fails."""
+    """Fetch data — tries configured membrane first, then Pages mirror."""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "membrane-lens/1.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read().decode())
+            body = resp.read().decode()
+            if body.lstrip().startswith("<"):
+                raise ValueError("HTML catch-release, not JSON")
+            return json.loads(body)
     except Exception as local_err:
-        # If local failed, try remote fallback
-        if "localhost" in url or "127.0.0.1" in url:
-            remote_url = url.replace(_LOCAL, _REMOTE_MEMBRANE)
+        remote_url = url
+        for old, new in ((_LOCAL, _REMOTE_MEMBRANE), (MEMBRANE, _REMOTE_MEMBRANE)):
+            if old and old in remote_url:
+                remote_url = remote_url.replace(old, new)
+                break
+        else:
+            # absolute path on a dead host → rebuild on Pages
+            path = url.split("://", 1)[-1]
+            path = "/" + path.split("/", 1)[-1] if "/" in path else ""
+            remote_url = _REMOTE_MEMBRANE + path
+        if remote_url != url:
             try:
                 req = urllib.request.Request(remote_url, headers={"User-Agent": "membrane-lens/1.0"})
                 with urllib.request.urlopen(req, timeout=12) as resp:
-                    return json.loads(resp.read().decode())
-            except Exception:
-                pass
+                    body = resp.read().decode()
+                    if body.lstrip().startswith("<"):
+                        raise ValueError("HTML catch-release, not JSON")
+                    return json.loads(body)
+            except Exception as remote_err:
+                return {"error": str(local_err), "remote": str(remote_err), "hint": "local + Pages failed"}
         return {"error": str(local_err), "hint": "tried local + remote"}
 
 
@@ -315,52 +324,110 @@ def fetch(url):
 
 def handle_counts(_args):
     now = fetch(FEEDS["now"])
-    if "error" in now:
-        return json.dumps({"error": now["error"], "hint": "membrane unreachable — check network"})
-
-    counts = {
-        "timestamp": now.get("instant", {}).get("utc"),
-        "entities": {
+    dash = fetch(FEEDS["dashboard"])
+    topo = fetch(FEEDS["topology"])
+    # live desk mouths
+    local_tags = {}
+    try:
+        req = urllib.request.Request("http://127.0.0.1:11434/api/tags", headers={"User-Agent": "membrane-lens/gaian"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            local_tags = json.loads(resp.read().decode())
+    except Exception as e:
+        local_tags = {"error": str(e)}
+    tissues = [m.get("name") for m in local_tags.get("models", []) if "gaia-tissue" in m.get("name", "")]
+    if isinstance(now, dict) and "error" not in now and now.get("classification"):
+        base_ts = now.get("instant", {}).get("utc")
+        entities = {
             "total": now.get("classification", {}).get("total", 0),
             "self": now.get("classification", {}).get("self", 0),
             "non_self": now.get("classification", {}).get("non_self", 0),
             "partial": now.get("classification", {}).get("partial", 0),
             "null": now.get("classification", {}).get("null", 0),
             "confidence": now.get("classification", {}).get("confidence", 0),
-        },
-        "traffic": {
+        }
+        traffic = {
             "human": now.get("flow", {}).get("human", 0),
             "bot": now.get("flow", {}).get("bot", 0),
             "total": now.get("flow", {}).get("total", 0),
             "human_pct": now.get("flow", {}).get("human_pct", 0),
             "trend": now.get("flow", {}).get("rate_trend", "?"),
-        },
-        "pulse": {
+        }
+        pulse = {
             "value": now.get("pulse", {}).get("value", 0),
             "trend": now.get("pulse", {}).get("trend", "?"),
             "rhythm": now.get("pulse", {}).get("rhythm", 0),
-        },
-        "mesh": now.get("mesh", {}),
-        "cube": {
+        }
+        mesh = now.get("mesh", {})
+        cube = {
             "scale": now.get("cube", {}).get("scale_name", "?"),
             "dimensions": now.get("cube", {}).get("dimensions", 0),
-        },
-        "membrane": {
+        }
+        membrane = {
             "chain_depth": now.get("membrane", {}).get("chain_depth", 0),
             "chain_hours": now.get("membrane", {}).get("chain_hours", 0),
             "identity_match": now.get("membrane", {}).get("identity_match", 0),
-        },
-        "negentropy": {
+        }
+        negentropy = {
             "blackwall_blocks": now.get("negentropy", {}).get("blackwall_blocks", 0),
             "ai_blocked": now.get("negentropy", {}).get("ai_blocked", 0),
-        },
-        "topology": {
+        }
+        topology = {
             "clusters": now.get("topo_sort", {}).get("clusters", 0),
             "nodes": now.get("topo_sort", {}).get("nodes", 0),
             "edges": now.get("topo_sort", {}).get("edges", 0),
+        }
+    else:
+        # Pages/dashboard digest — dogfood when now.json schema missing
+        base_ts = dash.get("ts") if isinstance(dash, dict) else None
+        gates = (dash.get("gates") or {}) if isinstance(dash, dict) else {}
+        entities = {
+            "total": len(gates.get("alive", []) or []) + len(gates.get("down", []) or []),
+            "self": len(gates.get("alive", []) or []),
+            "non_self": len(gates.get("down", []) or []),
+            "partial": 0,
+            "null": 0,
+            "confidence": 1 if gates else 0,
+        }
+        traffic = {
+            "human": dash.get("visitors", 0) if isinstance(dash, dict) else 0,
+            "bot": 0,
+            "total": dash.get("visitors", 0) if isinstance(dash, dict) else 0,
+            "human_pct": 100 if isinstance(dash, dict) and dash.get("visitors") else 0,
+            "trend": "desk",
+        }
+        heart = (dash.get("heart") or {}) if isinstance(dash, dict) else {}
+        pulse = {"value": heart.get("bpm", 0), "trend": "heart", "rhythm": heart.get("total_beats", 0)}
+        mesh = {"feeds": (dash.get("feeds") if isinstance(dash, dict) else {}), "cellMembrane": dash.get("cellMembrane") if isinstance(dash, dict) else None}
+        cube = {"scale": "desk", "dimensions": 3}
+        membrane = {"chain_depth": 1, "chain_hours": 0, "identity_match": 1}
+        negentropy = {"blackwall_blocks": 0, "ai_blocked": 0}
+        topology = {
+            "clusters": 1,
+            "nodes": len((topo.get("nodes") if isinstance(topo, dict) else []) or []),
+            "edges": (topo.get("edges") if isinstance(topo, dict) else 0) or 0,
+        }
+    counts = {
+        "timestamp": base_ts,
+        "entities": entities,
+        "traffic": traffic,
+        "pulse": pulse,
+        "mesh": mesh,
+        "cube": cube,
+        "membrane": membrane,
+        "negentropy": negentropy,
+        "topology": topology,
+        "dogfood": {
+            "organ": "squirrel-mcp",
+            "local_ollama_models": len(local_tags.get("models", []) or []),
+            "tissues": tissues,
+            "preferred": "gaia-tissue-code:2026-11-13",
+            "openai": "http://127.0.0.1:11434/v1",
+            "openrouter": "https://openrouter.ai/api/v1",
+            "law": "intra=tissue · online=OpenRouter Squirrel MCP key · Ultra=big brother",
         },
     }
     return json.dumps(counts, indent=2)
+
 
 
 def handle_observe(args):
@@ -864,7 +931,7 @@ def handle_neural_api(args):
     """biomeOS Neural API — capability registry and signal tools."""
     what = args.get("what", "signals")
     import pathlib
-    biome_config = pathlib.Path.home() / "Development" / "ecoPrimals" / "primals" / "biomeOS" / "config"
+    biome_config = pathlib.Path.home() / "Desktop" / "Gaia" / "primals" / "biomeOS" / "config"
     if what == "signals":
         try:
             import tomllib
