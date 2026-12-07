@@ -12,6 +12,7 @@ members = [
 
     # Service components
     "crates/services/commands",
+    "crates/services/chipmunk-lexicon",
 
     # Tool components
     "crates/tools/ai-tools",
