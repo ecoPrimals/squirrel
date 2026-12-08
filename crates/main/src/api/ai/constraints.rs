@@ -417,6 +417,21 @@ impl Default for ConstraintBuilder {
     }
 }
 
+/// Sovereign local-only policy (iteration 004).
+///
+/// Env: `SQUIRREL_SOVEREIGN_LOCAL_ONLY` or `SOVEREIGN_LOCAL_ONLY` (default **on**).
+/// Discovered cloud providers remain known; they are not authorized for execution.
+#[must_use]
+pub fn sovereign_local_only() -> bool {
+    for key in ["SQUIRREL_SOVEREIGN_LOCAL_ONLY", "SOVEREIGN_LOCAL_ONLY"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().to_ascii_lowercase();
+            return !matches!(v.as_str(), "0" | "false" | "no" | "off");
+        }
+    }
+    true
+}
+
 /// Parse constraints from request JSON
 pub fn from_request(req: &serde_json::Value) -> ConstraintSet {
     let mut builder = ConstraintBuilder::new();
@@ -432,8 +447,13 @@ pub fn from_request(req: &serde_json::Value) -> ConstraintSet {
         match privacy {
             "local" | "private" => builder = builder.require_local(),
             "prefer_local" => builder = builder.prefer_local(),
+            "any" | "cloud_ok" => {
+                // Explicit opt-out of sovereign default for this request only.
+            }
             _ => {}
         }
+    } else if sovereign_local_only() {
+        builder = builder.require_local();
     }
 
     if let Some(quality) = req.get("quality").and_then(|v| v.as_str()) {
@@ -690,9 +710,34 @@ mod tests {
     #[test]
     fn test_from_request_empty() {
         let req = serde_json::json!({});
-        let constraints = from_request(&req);
-        assert!(!constraints.optimizes_cost());
-        assert!(!constraints.requires_local());
+        // Sovereign default (on unless env disables) injects RequireLocal.
+        temp_env::with_vars(
+            [
+                ("SQUIRREL_SOVEREIGN_LOCAL_ONLY", Some("0")),
+                ("SOVEREIGN_LOCAL_ONLY", Some("0")),
+            ],
+            || {
+                let constraints = from_request(&req);
+                assert!(!constraints.optimizes_cost());
+                assert!(!constraints.requires_local());
+            },
+        );
+    }
+
+    #[test]
+    fn test_from_request_sovereign_default_requires_local() {
+        let req = serde_json::json!({});
+        temp_env::with_var("SQUIRREL_SOVEREIGN_LOCAL_ONLY", Some("1"), || {
+            assert!(from_request(&req).requires_local());
+        });
+    }
+
+    #[test]
+    fn test_from_request_privacy_any_skips_sovereign_inject() {
+        let req = serde_json::json!({ "privacy_level": "any" });
+        temp_env::with_var("SQUIRREL_SOVEREIGN_LOCAL_ONLY", Some("1"), || {
+            assert!(!from_request(&req).requires_local());
+        });
     }
 
     #[test]
