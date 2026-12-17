@@ -39,15 +39,23 @@ pub fn select_provider_with_constraints(
     );
 
     // Filter providers that meet hard constraints
-    let mut candidates: Vec<_> = providers
+    let candidates: Vec<_> = providers
         .iter()
         .filter(|p| meets_required_constraints(p, constraints))
         .cloned()
         .collect();
 
+    // Hard requirements (RequireLocal, etc.) must NOT silently fall back to
+    // unauthorized / cloud providers — iteration 004 sovereign policy.
     if candidates.is_empty() {
-        debug!("No providers meet required constraints, falling back to all providers");
-        candidates = providers.to_vec();
+        if has_hard_requirements(constraints) {
+            debug!(
+                "No providers meet hard constraints — capability unavailable (no cloud escalate)"
+            );
+            return None;
+        }
+        debug!("No soft-filter matches; scoring full provider set");
+        return select_default_provider(providers, task_type);
     }
 
     // Score providers based on preferences
@@ -72,6 +80,19 @@ pub fn select_provider_with_constraints(
 
     // Return best provider
     scored.first().map(|s| s.provider.clone())
+}
+
+fn has_hard_requirements(constraints: &[RoutingConstraint]) -> bool {
+    constraints.iter().any(|c| {
+        matches!(
+            c,
+            RoutingConstraint::RequireLocal
+                | RoutingConstraint::RequireProvider(_)
+                | RoutingConstraint::MaxCost(_)
+                | RoutingConstraint::MaxLatency(_)
+                | RoutingConstraint::MinQuality(_)
+        )
+    })
 }
 
 /// Check if provider meets all required constraints
@@ -204,20 +225,22 @@ fn select_default_provider(
     providers: &[Arc<AiProvider>],
     task_type: &str,
 ) -> Option<Arc<AiProvider>> {
-    // Simple heuristic: prefer capable providers
-    for provider in providers {
+    // Prefer local/sovereign providers first (discovered cloud stays last).
+    let mut ordered: Vec<&Arc<AiProvider>> = providers.iter().collect();
+    ordered.sort_by_key(|p| !p.is_local());
+
+    for provider in ordered {
         match task_type {
             "text" if provider.supports_text_generation() => {
-                return Some(provider.clone());
+                return Some((*provider).clone());
             }
             "image" if provider.supports_image_generation() => {
-                return Some(provider.clone());
+                return Some((*provider).clone());
             }
             _ => {}
         }
     }
 
-    // Fallback to first provider
     providers.first().cloned()
 }
 
@@ -306,9 +329,10 @@ mod tests {
             .map(|p| p.provider_id().to_string());
         assert_eq!(picked.as_deref(), Some("l"));
 
+        // RequireLocal with only remote → None (no silent cloud escalate)
         let picked2 = select_provider_with_constraints(std::slice::from_ref(&remote), &c, "text")
             .map(|p| p.provider_id().to_string());
-        assert_eq!(picked2.as_deref(), Some("r"));
+        assert_eq!(picked2, None);
     }
 
     #[test]

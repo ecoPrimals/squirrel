@@ -404,8 +404,19 @@ impl AiRouter {
             ));
         }
 
+        // Sovereign default: inject RequireLocal when policy is on and caller
+        // did not already set local/privacy constraints (iteration 004).
+        let mut constraints = request.constraints.clone();
+        if super::constraints::sovereign_local_only()
+            && !constraints
+                .iter()
+                .any(|c| matches!(c, super::constraints::RoutingConstraint::RequireLocal))
+        {
+            constraints.insert(0, super::constraints::RoutingConstraint::RequireLocal);
+        }
+
         // Use constraint-based selection if constraints provided
-        let selected = if request.constraints.is_empty() {
+        let selected = if constraints.is_empty() {
             // Fallback to old selector logic
             let provider_infos = self.get_text_generation_providers().await?;
             let selected_info = self
@@ -422,13 +433,16 @@ impl AiRouter {
         } else {
             info!(
                 "Using constraint-based routing with {} constraint(s)",
-                request.constraints.len()
+                constraints.len()
             );
-            select_provider_with_constraints(&text_providers, &request.constraints, "text")
+            select_provider_with_constraints(&text_providers, &constraints, "text")
         };
 
         let provider = selected.ok_or_else(|| {
-            PrimalError::OperationFailed("No suitable provider found".to_string())
+            PrimalError::OperationFailed(
+                "capability_unavailable: no eligible local provider (sovereign policy — never escalate to cloud)"
+                    .to_string(),
+            )
         })?;
 
         info!(

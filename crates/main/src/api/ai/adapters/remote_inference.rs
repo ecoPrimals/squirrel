@@ -160,30 +160,53 @@ impl RemoteInferenceAdapter {
     /// Whether what is sent to this provider stays on this device: a Unix
     /// socket, or an HTTP endpoint on the loopback address.
     pub fn on_this_device(&self) -> bool {
-        let Some(endpoint) = self.config.endpoint.as_deref() else {
+        match self.endpoint_host() {
+            None => self.config.socket_path.is_some(),
+            Some(host) => {
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }
+        }
+    }
+
+    /// Authorized for sovereign local policy: UDS, loopback, RFC1918, or `*.lan`.
+    /// Public cloud hosts (e.g. openrouter.ai) are discovered ≠ authorized.
+    pub fn is_authorized_local_endpoint(&self) -> bool {
+        if self.config.endpoint.is_none() {
             return self.config.socket_path.is_some();
-        };
-        let Some(rest) = endpoint
-            .strip_prefix("http://")
-            .or_else(|| endpoint.strip_prefix("https://"))
-        else {
+        }
+        let Some(host) = self.endpoint_host() else {
             return false;
         };
+        if host.eq_ignore_ascii_case("localhost") || host.ends_with(".lan") {
+            return true;
+        }
+        match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            }
+            Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+            Err(_) => false,
+        }
+    }
+
+    fn endpoint_host(&self) -> Option<&str> {
+        let endpoint = self.config.endpoint.as_deref()?;
+        let rest = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))?;
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        // user@host:port, [v6]:port
         let host_port = authority.rsplit('@').next().unwrap_or_default();
-        let host = host_port.strip_prefix('[').map_or_else(
+        Some(host_port.strip_prefix('[').map_or_else(
             || {
                 host_port
                     .rsplit_once(':')
                     .map_or(host_port, |(host, _)| host)
             },
             |v6| v6.split(']').next().unwrap_or_default(),
-        );
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+        ))
     }
 
     /// Whether this provider was registered with an HTTP endpoint.
@@ -357,7 +380,9 @@ impl AiProviderAdapter for RemoteInferenceAdapter {
     }
 
     fn is_local(&self) -> bool {
-        self.config.socket_path.is_some() || self.is_http()
+        // Sovereign local = UDS or organism LAN/loopback HTTP — never public cloud.
+        // (Bugfix: `is_http()` alone treated OpenRouter as local.)
+        self.is_authorized_local_endpoint()
     }
 
     fn cost_per_unit(&self) -> Option<f64> {
@@ -842,6 +867,57 @@ mod http_tests {
             serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}").await;
         let err = super::local_http_provider(&url).await.unwrap_err();
         assert!(err.to_string().contains("no model"), "{err}");
+    }
+
+    #[test]
+    fn authorized_local_accepts_loopback_and_lan_rejects_cloud() {
+        use super::{RemoteInferenceAdapter, RemoteProviderConfig};
+        use crate::api::ai::adapters::AiProviderAdapter;
+
+        let loopback = RemoteInferenceAdapter::new(RemoteProviderConfig {
+            provider_id: "local-ai".into(),
+            socket_path: None,
+            endpoint: Some("http://127.0.0.1:11435".into()),
+            models: vec![],
+            supported_tasks: vec![],
+            supports_streaming: false,
+            max_context_size: 0,
+            quality_tier: None,
+            cost_per_unit: None,
+        });
+        assert!(loopback.is_authorized_local_endpoint());
+        assert!(loopback.is_local());
+        assert!(loopback.on_this_device());
+
+        let lan = RemoteInferenceAdapter::new(RemoteProviderConfig {
+            provider_id: "north".into(),
+            socket_path: None,
+            endpoint: Some("http://192.168.4.106:11434".into()),
+            models: vec![],
+            supported_tasks: vec![],
+            supports_streaming: false,
+            max_context_size: 0,
+            quality_tier: None,
+            cost_per_unit: None,
+        });
+        assert!(lan.is_authorized_local_endpoint());
+        assert!(lan.is_local());
+        assert!(!lan.on_this_device());
+
+        let cloud = RemoteInferenceAdapter::new(RemoteProviderConfig {
+            provider_id: "openrouter".into(),
+            socket_path: None,
+            endpoint: Some("https://openrouter.ai/api/v1".into()),
+            models: vec![],
+            supported_tasks: vec![],
+            supports_streaming: false,
+            max_context_size: 0,
+            quality_tier: None,
+            cost_per_unit: None,
+        });
+        assert!(!cloud.is_authorized_local_endpoint());
+        assert!(!cloud.is_local());
+        assert!(!cloud.on_this_device());
     }
 
     #[test]
