@@ -104,7 +104,9 @@ pub enum Commands {
     /// health, identity and the list of capabilities; the operator names
     /// any others in `SQUIRREL_MCP_CALL_ALLOW`.
     Mcp {
-        /// Path to the Squirrel server's Unix socket (optional, auto-detected if not specified)
+        /// Unix socket path, or `host:port` / `tcp:host:port` on this desk.
+        /// Optional. Unix auto-detects the socket. TCP uses `SQUIRREL_BIND` and
+        /// `SQUIRREL_PORT`, which default to `127.0.0.1:11438`.
         #[arg(short, long)]
         socket: Option<String>,
     },

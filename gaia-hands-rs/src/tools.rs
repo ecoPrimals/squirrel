@@ -87,7 +87,8 @@ pub fn specs() -> Vec<Spec> {
         Spec {
             name: "run_shell",
             redox: Redox::Oxidize,
-            description: "Run a shell command in the root directory (PowerShell on Windows, sh elsewhere).",
+            description: "Run python3 -m unittest on a relative path inside an authorized workspace. \
+                          Pipes, python -c, and paths outside the workspace are refused. This is not a host shell.",
             schema: json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_secs": {"type": "integer", "description": "Default 60, max 600."}
@@ -102,14 +103,26 @@ pub fn redox_of(name: &str) -> Option<Redox> {
 
 pub struct Hands {
     root: PathBuf,
+    isolated: bool,
 }
 
 impl Hands {
     pub fn new(root: &Path) -> Result<Self, String> {
-        let root = root
-            .canonicalize()
-            .map_err(|e| format!("root {}: {e}", root.display()))?;
-        Ok(Self { root })
+        let root = canonicalize_root(root)?;
+        let isolated = std::env::var("GAIA_HANDS_WORKSPACE")
+            .ok()
+            .and_then(|raw| Path::new(&raw).canonicalize().ok())
+            .is_some_and(|got| got == root);
+        Ok(Self { root, isolated })
+    }
+
+    /// `isolated` is the explicit workspace authorization. A root path alone is not it.
+    pub fn open(root: &Path, isolated: bool) -> Result<Self, String> {
+        Ok(Self { root: canonicalize_root(root)?, isolated })
+    }
+
+    pub fn isolated(&self) -> bool {
+        self.isolated
     }
 
     pub fn root(&self) -> &Path {
@@ -319,22 +332,55 @@ impl Hands {
         Ok(format!("replaced {} occurrence(s) in {}", if all { count } else { 1 }, self.rel(&full)))
     }
 
+    /// On Linux, unittest runs inside bubblewrap with only this workspace writable.
+    /// A path check cannot stop `python` from opening a host file. The sandbox can.
+    fn command_for(&self, args: &[String]) -> Command {
+        if cfg!(windows) || !Path::new("/usr/bin/bwrap").is_file() {
+            let mut cmd = Command::new(&args[0]);
+            cmd.args(&args[1..]);
+            cmd.current_dir(&self.root);
+            return cmd;
+        }
+        let root = self.root.display().to_string();
+        let mut cmd = Command::new("bwrap");
+        cmd.arg("--ro-bind").arg("/usr").arg("/usr");
+        if Path::new("/lib").is_dir() {
+            cmd.arg("--ro-bind").arg("/lib").arg("/lib");
+        }
+        if Path::new("/lib64").is_dir() {
+            cmd.arg("--ro-bind").arg("/lib64").arg("/lib64");
+        }
+        cmd.arg("--symlink").arg("usr/bin").arg("/bin");
+        cmd.arg("--proc").arg("/proc");
+        cmd.arg("--dev").arg("/dev");
+        cmd.arg("--bind").arg(&root).arg("/work");
+        cmd.arg("--chdir").arg("/work");
+        cmd.arg("--die-with-parent");
+        cmd.arg("--");
+        cmd.args(args);
+        cmd
+    }
+
+    fn reject_escaping_arg(&self, arg: &str) -> Result<(), String> {
+        let absolute = arg.starts_with('/') || arg.starts_with('\\') || (arg.len() >= 3 && arg.as_bytes().get(1) == Some(&b':'));
+        let nested = arg.contains('/') || arg.contains('\\');
+        if absolute || nested {
+            self.resolve(arg)?;
+        }
+        Ok(())
+    }
+
     fn run_shell(&self, command: &str, timeout_secs: u64) -> Result<String, String> {
-        if command.trim().is_empty() {
-            return Err("command is required".into());
+        if !self.isolated {
+            return Err("shell refused: this root is not an authorized workspace. Set GAIA_HANDS_WORKSPACE to this root. A root path is not shell isolation.".into());
+        }
+        let args = shell_argv(command)?;
+        for arg in args.iter().skip(3) {
+            self.reject_escaping_arg(arg)?;
         }
         let timeout = Duration::from_secs(timeout_secs.clamp(1, 600));
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-        let mut child = cmd
-            .current_dir(&self.root)
+        let mut child = self
+            .command_for(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -375,6 +421,35 @@ impl Hands {
         }
         Ok(clip(&out))
     }
+}
+
+fn canonicalize_root(root: &Path) -> Result<PathBuf, String> {
+    root.canonicalize().map_err(|e| format!("root {}: {e}", root.display()))
+}
+
+/// The only oxidation command: `python` or `python3 -m unittest`, no shell.
+fn shell_argv(command: &str) -> Result<Vec<String>, String> {
+    if command.trim().is_empty() {
+        return Err("command is required".into());
+    }
+    if command.chars().any(|c| "|;&<>`$()\n{}*?\"'".contains(c)) {
+        return Err("shell metacharacters are refused".into());
+    }
+    if command.contains("..") {
+        return Err("path traversal is refused".into());
+    }
+    let args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+    let exe = args.first().map(String::as_str).unwrap_or("");
+    if exe != "python3" && exe != "python" {
+        return Err("shell only runs python3 -m unittest inside the workspace".into());
+    }
+    if args.iter().any(|a| a == "-c" || a == "-") {
+        return Err("python -c is refused".into());
+    }
+    if args.get(1).map(String::as_str) != Some("-m") || args.get(2).map(String::as_str) != Some("unittest") {
+        return Err("shell only runs python3 -m unittest".into());
+    }
+    Ok(args)
 }
 
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
@@ -456,6 +531,44 @@ mod tests {
         assert!(!from_root.contains("runs.jsonl"), "{from_root}");
         let named = hands.grep("needle", "data/hands", false).unwrap();
         assert!(named.contains("runs.jsonl:1:"), "{named}");
+    }
+
+    #[test]
+    fn shell_refuses_a_host_command_inside_an_isolate() {
+        let tree = Tree::new("host");
+        let hands = Hands::open(&tree.0, true).unwrap();
+        let err = hands.run_shell("cat /etc/hostname", 5).unwrap_err();
+        assert!(err.contains("only runs"), "{err}");
+    }
+
+    #[test]
+    fn shell_refuses_python_inline_code() {
+        let tree = Tree::new("pyc");
+        let hands = Hands::open(&tree.0, true).unwrap();
+        let err = hands.run_shell("python3 -c print(1)", 5).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn shell_refuses_when_the_workspace_is_not_authorized() {
+        let tree = Tree::new("noauth");
+        let hands = Hands::open(&tree.0, false).unwrap();
+        let err = hands.run_shell("python3 -m unittest test_one.py", 5).unwrap_err();
+        assert!(err.contains("not an authorized"), "{err}");
+    }
+
+    #[test]
+    fn shell_runs_unittest_inside_the_isolate() {
+        let tree = Tree::new("unit");
+        fs::write(
+            tree.0.join("test_one.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+        )
+        .unwrap();
+        let hands = Hands::open(&tree.0, true).unwrap();
+        let exe = if cfg!(windows) { "python" } else { "python3" };
+        let out = hands.run_shell(&format!("{exe} -m unittest test_one.py"), 30).unwrap();
+        assert!(out.contains("exit: 0"), "{out}");
     }
 
     #[test]

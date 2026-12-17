@@ -233,6 +233,6 @@ impl JsonRpcServer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "handlers_chat_tests.rs"]
 mod tests;

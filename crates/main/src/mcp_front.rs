@@ -261,6 +261,7 @@ impl<H: Hub + Sync> Front<H> {
             "list_primals" => self.list_primals().await,
             "list_methods" => self.list_methods(args).await,
             "call_method" => self.call_method(args).await,
+            "read" | "glob" | "grep" => crate::mcp_files::call(name, args),
             other => Err(format!("There is no tool called {other:?}.")),
         };
         let (text, failed) = match outcome {
@@ -568,6 +569,7 @@ fn initialize(params: &Value) -> Value {
         "instructions": "Squirrel is the hub of the primals running on this machine. \
             ask_local_model puts a question to a model that runs here, so nothing in the prompt \
             leaves the machine. cross_models lets one model hear what another just said. \
+            read, glob and grep look at files inside one workspace and do not write. \
             list_primals and list_methods show what is running and what it can do; call_method \
             calls a method on one of them. By default only health, identity and capability \
             methods can be called."
@@ -577,7 +579,7 @@ fn initialize(params: &Value) -> Value {
 /// The tools offered to the client.
 fn tool_definitions() -> Value {
     let no_args = json!({ "type": "object", "properties": {}, "additionalProperties": false });
-    json!([
+    let tools = json!([
         {
             "name": "ask_local_model",
             "description": "Put a question to a language model running on this machine. \
@@ -654,7 +656,15 @@ fn tool_definitions() -> Value {
                 "required": ["primal", "method"]
             }
         }
-    ])
+    ]);
+    let mut tools = match tools {
+        Value::Array(list) => list,
+        other => return other,
+    };
+    if let Value::Array(files) = crate::mcp_files::definitions() {
+        tools.extend(files);
+    }
+    Value::Array(tools)
 }
 
 /// Serve MCP on `reader`/`writer` until the client closes its end.
@@ -809,6 +819,113 @@ async fn socket_rpc(
     reply.get("result").cloned().ok_or_else(|| {
         SocketMiss::Unreadable(format!("{name} answered {method} without a result."))
     })
+}
+
+/// The hub reached over TCP. This desk's Squirrel listens on a loopback port.
+#[cfg(not(unix))]
+pub struct TcpHub {
+    squirrel: String,
+}
+
+#[cfg(not(unix))]
+impl TcpHub {
+    /// A hub whose Squirrel server listens at `addr` (`host:port` or `tcp:host:port`).
+    ///
+    /// When `addr` is empty, `SQUIRREL_BIND` and `SQUIRREL_PORT` are used, and
+    /// those default to `127.0.0.1:11438`.
+    #[must_use]
+    pub fn new(addr: Option<String>) -> Self {
+        let given = addr.unwrap_or_default();
+        let squirrel = if given.trim().is_empty() {
+            let host = std::env::var("SQUIRREL_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
+            let port = std::env::var("SQUIRREL_PORT").unwrap_or_else(|_| "11438".to_string());
+            format!("{host}:{port}")
+        } else {
+            given
+        };
+        Self { squirrel }
+    }
+}
+
+/// `host:port` from a TCP address. A filesystem path is not one.
+#[cfg(not(unix))]
+fn tcp_addr(raw: &str) -> Option<String> {
+    let raw = raw.trim().strip_prefix("tcp:").unwrap_or(raw.trim());
+    let (host, port) = raw.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+#[cfg(not(unix))]
+impl Hub for TcpHub {
+    async fn call(
+        &self,
+        socket: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let raw = socket.unwrap_or(&self.squirrel);
+        let Some(addr) = tcp_addr(raw) else {
+            return Err(format!(
+                "{raw} is not a TCP address. This desk reaches the nucleus over TCP, such as 127.0.0.1:11438."
+            ));
+        };
+        tcp_rpc(&addr, method, &params).await
+    }
+}
+
+/// Longest wait for an answer over TCP. A model's answer can take a while.
+#[cfg(not(unix))]
+const TCP_PATIENCE: Duration = Duration::from_secs(180);
+
+/// Largest answer read from the hub.
+#[cfg(not(unix))]
+const TCP_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg(not(unix))]
+async fn tcp_rpc(addr: &str, method: &str, params: &Value) -> Result<Value, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("{addr} did not accept the connection in time."))?
+        .map_err(|e| format!("Cannot reach {addr}: {e}"))?;
+    let (read_half, mut write_half) = stream.into_split();
+
+    let mut request =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    request.push('\n');
+    write_half
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("Cannot send to {addr}: {e}"))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| format!("Cannot send to {addr}: {e}"))?;
+
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(read_half.take(TCP_ANSWER_BYTES));
+    tokio::time::timeout(TCP_PATIENCE, reader.read_until(b'\n', &mut line))
+        .await
+        .map_err(|_| format!("{addr} did not answer {method} in time."))?
+        .map_err(|e| format!("Cannot read from {addr}: {e}"))?;
+
+    let reply: Value = serde_json::from_slice(&line)
+        .map_err(|_| format!("{addr} answered {method} with something that is not JSON."))?;
+    if let Some(error) = reply.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(format!("{addr} refused {method}: {message}"));
+    }
+    reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("{addr} answered {method} without a result."))
 }
 
 #[cfg(test)]
@@ -969,7 +1086,7 @@ mod tests {
         )
         .await;
         let tools = reply["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 10);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(

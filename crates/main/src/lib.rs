@@ -68,6 +68,8 @@ pub mod error;
 // Squirrel consumes compute.hardware.observe via capability IPC.
 /// MCP front end: `squirrel mcp` — the hub as a Model Context Protocol server.
 pub mod mcp_front;
+/// File tools the MCP front offers: `read`, `glob`, `grep`.
+mod mcp_files;
 pub mod metrics;
 pub mod monitoring;
 /// Niche self-knowledge: identity, capabilities, costs, dependencies.

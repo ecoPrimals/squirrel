@@ -128,11 +128,20 @@ async fn run_mcp(socket: Option<String>) -> i32 {
     }
 }
 
-/// MCP mode needs Unix sockets to reach the server.
+/// MCP mode on this desk reaches the Squirrel server over its TCP door.
 #[cfg(not(unix))]
-async fn run_mcp(_socket: Option<String>) -> i32 {
-    error!("squirrel mcp needs Unix sockets, which this platform does not have");
-    exit_codes::CONFIG_ERROR
+async fn run_mcp(socket: Option<String>) -> i32 {
+    use squirrel::mcp_front::{CallPolicy, Front, TcpHub};
+
+    let front = Front::new(TcpHub::new(socket), CallPolicy::from_env());
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    match squirrel::mcp_front::serve(&front, stdin, tokio::io::stdout()).await {
+        Ok(()) => exit_codes::SUCCESS,
+        Err(e) => {
+            error!("MCP session ended with an error: {e}");
+            exit_codes::ERROR
+        }
+    }
 }
 
 /// Run client mode: connect to socket, send JSON-RPC, print response

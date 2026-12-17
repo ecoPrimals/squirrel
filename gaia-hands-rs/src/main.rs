@@ -3,7 +3,8 @@
 //!   gaia-hands [mcp]                                  stdio MCP server (default)
 //!   gaia-hands agent [--model M] [--steps N] [--reduce-only] <task...>
 //!
-//! Env: GAIA_ROOT (default: current dir), GAIA_MODEL (default: gaia-tissue-hands), OLLAMA_HOST.
+//! Env: GAIA_ROOT, GAIA_MODEL (default qwen3:8b), GAIA_RUNTIME (ollama|basalt),
+//! GAIA_NUM_CTX, GAIA_MAX_SECONDS, GAIA_OXIDIZE=1, OLLAMA_HOST, GAIA_BASALT_HOST.
 
 mod agent;
 mod tools;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tools::{Hands, Redox};
 
-const DEFAULT_MODEL: &str = "gaia-tissue-hands:latest";
+const DEFAULT_MODEL: &str = "qwen3:8b";
 const DEFAULT_STEPS: usize = 16;
 
 fn default_model() -> String {
@@ -79,12 +80,28 @@ fn cli_agent(args: &[String]) -> Result<(), String> {
         return Err("usage: gaia-hands agent [--model M] [--steps N] [--reduce-only] <task...>".into());
     }
     let hands = hands()?;
+    let oxidize_flag = std::env::var("GAIA_OXIDIZE").map_or(false, |v| v == "1");
+    let oxidize = oxidize_flag && hands.isolated();
+    if oxidize_flag && !hands.isolated() {
+        eprintln!("oxidize refused: GAIA_HANDS_WORKSPACE does not name this root");
+    }
     eprintln!("🌿 gaia-hands · {model} · root {}", hands.root_display());
-    let mut gate = |name: &str, args: &Value| !reduce_only && ask_kevin(name, args);
+    let mut gate = |name: &str, args: &Value| {
+        if reduce_only {
+            return false;
+        }
+        if oxidize {
+            return true;
+        }
+        ask_kevin(name, args)
+    };
     let mut log = |line: &str| eprintln!("{line}");
     let run = agent::run(&hands, &model, &task, steps, &mut gate, &mut log)?;
     record(&hands, &model, &task, &run);
     println!("{}", run.answer);
+    if run.answer == "cancelled" {
+        return Err("cancelled".into());
+    }
     Ok(())
 }
 
@@ -120,7 +137,7 @@ fn mcp_call(hands: &Hands, name: &str, args: &Value) -> Result<String, String> {
     }
     let model = args["model"].as_str().map(str::to_string).unwrap_or_else(default_model);
     let steps = args["max_steps"].as_u64().map_or(DEFAULT_STEPS, |n| n.clamp(1, 64) as usize);
-    let oxidize = args["oxidize"].as_bool().unwrap_or(false);
+    let oxidize = args["oxidize"].as_bool().unwrap_or(false) && hands.isolated();
     let mut gate = |_: &str, _: &Value| oxidize;
     let mut log = |line: &str| eprintln!("{line}");
     let run = agent::run(hands, &model, &task, steps, &mut gate, &mut log)?;
@@ -192,6 +209,6 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("gaia-hands: {e}");
-        std::process::exit(1);
+        std::process::exit(if e == "cancelled" { 3 } else { 1 });
     }
 }

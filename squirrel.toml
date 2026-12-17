@@ -12,7 +12,8 @@ enable_retry = true
 max_retries = 2
 # HOUSE (intra)
 preferred_model = "gaia-tissue-code:2026-11-13"
-local_endpoint = "http://127.0.0.1:11434/v1"
+local_endpoint = "http://127.0.0.1:11435/v1"
+# biomeGate HEART via fleet · direct http://192.168.4.114:11434/v1
 # ONLINE (OpenRouter · key name Squirrel MCP · tracking key_LCTDx38azeEFhJSF)
 openrouter_base = "https://openrouter.ai/api/v1"
 # BIG BROTHER = Cursor Ultra plan (outside squirrel process)
